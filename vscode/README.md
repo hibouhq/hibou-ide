@@ -61,14 +61,15 @@ The import command requires the `hibou/remediationApply` capability.
 Plain Git patches remain applicable with normal Git tooling; this
 review action requires the JSON artifact's base/hash/file metadata.
 
-**hibou: Prepare Batch Dependency Fixes** discovers committed independent npm
-package-lock v3 modules and uses installed local Node/npm after explicit
-workspace/execution consent. The review workspace supports Automatic, fresh
-deps.dev suggestions and exact direct-dependency versions, module selection,
-explicit major/prerelease choices, safe regeneration and read-only diff review.
-Both original and generated lockfiles undergo strict native verification.
-Unsupported manager/configuration layouts are explained; no manager is silently
-substituted and no executable is downloaded.
+**hibou: Prepare Batch Dependency Fixes** discovers committed dependency
+manifests (npm `package-lock.json` v3, Maven `pom.xml`, Python
+`requirements*.txt`) and uses local tooling after explicit workspace/execution
+consent. The review workspace supports Automatic, fresh deps.dev suggestions
+and exact direct-dependency versions, module selection, explicit
+major/prerelease choices, safe regeneration, read-only diff review, and
+persistent actions to apply, export, or create a managed PR. Unsupported
+manager/configuration layouts are explained; no manager is silently substituted
+and no executable is downloaded.
 
 **Create PR with Hibou** is a separately confirmed action for installations and
 tokens with the required managed-generation/publication rights. It regenerates

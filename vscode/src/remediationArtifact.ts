@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 
-type Artifact = {
+export type Artifact = {
   base_sha: string;
   sha256: string;
   patch: string;
@@ -11,6 +11,11 @@ type Artifact = {
     selected_vulns_addressed: boolean;
     no_introduced_vulns: boolean;
   }[];
+};
+
+export type DecodedArtifact = {
+  artifact: Artifact;
+  patch: string;
 };
 
 function record(value: unknown): value is Record<string, unknown> {
@@ -33,14 +38,13 @@ function artifact(value: unknown): value is Artifact {
       && v.dependency_files_consistent === true && v.selected_vulns_addressed === true && v.no_introduced_vulns === true);
 }
 
-export function decodeArtifact(text: string): { artifact: Artifact; patch: string } {
-  const parsed: unknown = JSON.parse(text);
+export function validateArtifact(parsed: unknown): DecodedArtifact {
   if (!artifact(parsed)) throw new Error("Invalid or incompletely verified dependency-patch artifact.");
   if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(parsed.patch)) {
     throw new Error("Invalid patch encoding.");
   }
   const bytes = Buffer.from(parsed.patch, "base64");
-  if (!Buffer.from(bytes.toString("utf8"),"utf8").equals(bytes)) {
+  if (!Buffer.from(bytes.toString("utf8"), "utf8").equals(bytes)) {
     throw new Error("Patch is not valid UTF-8 text and cannot be reviewed safely.");
   }
   if (bytes.length === 0 || bytes.length > 32 * 1024 * 1024
@@ -48,4 +52,8 @@ export function decodeArtifact(text: string): { artifact: Artifact; patch: strin
     throw new Error("Patch integrity verification failed.");
   }
   return { artifact: parsed, patch: bytes.toString("utf8") };
+}
+
+export function decodeArtifact(text: string): DecodedArtifact {
+  return validateArtifact(JSON.parse(text));
 }

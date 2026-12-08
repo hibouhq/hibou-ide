@@ -1,7 +1,7 @@
 import { strict as assert } from "node:assert";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
-import { decodeArtifact } from "../remediationArtifact";
+import { decodeArtifact, validateArtifact } from "../remediationArtifact";
 
 function fixture() {
   const patch = Buffer.from("diff --git a/package.json b/package.json\n");
@@ -20,6 +20,13 @@ test("decodes a hash-verified batch without modifying its bytes", () => {
   const result = decodeArtifact(JSON.stringify(input));
   assert.equal(result.patch, Buffer.from(input.patch, "base64").toString("utf8"));
   assert.deepEqual(result.artifact, input);
+});
+
+test("validates an already-parsed artifact object without JSON round-trip", () => {
+  const input = fixture();
+  const result = validateArtifact(input);
+  assert.equal(result.patch, Buffer.from(input.patch, "base64").toString("utf8"));
+  assert.equal(result.artifact, input);
 });
 
 test("rejects corrupted, invalid and unverified artifacts", () => {

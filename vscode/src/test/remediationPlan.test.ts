@@ -23,7 +23,7 @@ class Element {
   fire(event: string): void { this.events.get(event)?.(); }
 }
 
-function harness() {
+function harness(initialState?: unknown) {
   const ids = new Map<string, Element>();
   const get = (id: string) => {
     let node = ids.get(id);
@@ -31,11 +31,16 @@ function harness() {
     return node;
   };
   get("upgrade-level").value = "minor";
+  let state: unknown = initialState;
   const messages: unknown[] = [];
   let receive: (event: { data: unknown }) => void = () => {};
   const moduleInputs = () => get("modules").children.flatMap((module) => module.children.filter((node) => node.tag === "input"));
   runInNewContext(readFileSync(path.join(__dirname, "../../media/remediation-plan.js"), "utf8"), {
-    acquireVsCodeApi: () => ({ getState: () => undefined, setState: () => {}, postMessage: (message: unknown) => messages.push(message) }),
+    acquireVsCodeApi: () => ({
+      getState: () => state,
+      setState: (next: unknown) => { state = next; },
+      postMessage: (message: unknown) => messages.push(message),
+    }),
     document: {
       getElementById: get, createElement: (tag: string) => new Element(tag),
       createTextNode: (text: string) => { const node = new Element("text"); node.textContent = text; return node; },
@@ -45,6 +50,7 @@ function harness() {
   });
   return {
     get, messages, moduleInputs,
+    getState: () => state,
     send: (data: unknown) => receive({ data }),
     last: () => JSON.parse(JSON.stringify(messages[messages.length - 1])),
   };
@@ -111,12 +117,84 @@ test("major upgrades need explicit acknowledgment and excluded modules stay excl
 
 test("apply or export failure does not invalidate a generated patch", () => {
   const h = harness();
-  h.send({ type: "prepared", prepared: prepared() });
-  h.send({ type: "readyArtifact" });
+  h.send({ type: "prepared", prepared: prepared(), managedAvailable: true });
+  h.send({ type: "readyArtifact", summary: { changes: 2, units: 1, sha256: "a".repeat(64) } });
   h.send({ type: "reviewError", message: "affected file has local changes" });
-  assert.equal(h.get("review").hidden, false);
+  assert.equal(h.get("local-actions").hidden, false);
+  assert.equal(h.get("open-diff").disabled, false);
+  assert.equal(h.get("apply").disabled, false);
+  assert.equal(h.get("managed-generate").hidden, false);
   assert.equal(h.get("generate").disabled, true);
   assert.match(h.get("status").textContent, /still ready/);
+});
+
+test("persistent managed PR lifecycle works inside the webview", () => {
+  const h = harness();
+  h.send({ type: "prepared", prepared: prepared(), managedAvailable: true });
+  h.send({ type: "readyArtifact", summary: { changes: 1, units: 1, sha256: "b".repeat(64) } });
+  h.get("managed-generate").fire("click");
+  assert.equal(h.last().type, "managedGenerate");
+  h.send({
+    type: "managedReady",
+    managed: {
+      job_id: "job-1", revision: 2, repository: "github/acme/app", target_branch: "main",
+      proposal_branch: "hibou/remediation-main-abc", base_sha: "a".repeat(40), changes: 2, sha256: "c".repeat(64),
+    },
+  });
+  assert.equal(h.get("managed-card").hidden, false);
+  assert.equal(h.get("managed-publish").hidden, false);
+  assert.equal(h.get("managed-cancel").hidden, false);
+  assert.equal(h.get("open-pr").hidden, true);
+  h.get("managed-publish").fire("click");
+  assert.equal(h.last().type, "managedPublish");
+  h.send({ type: "managedPublished", pr: { number: 42, title: "Fix deps", html_url: "https://github.com/acme/app/pull/42" } });
+  assert.equal(h.get("managed-publish").hidden, true);
+  assert.equal(h.get("managed-cancel").hidden, true);
+  assert.equal(h.get("open-pr").hidden, false);
+  h.get("open-pr").fire("click");
+  assert.equal(h.last().type, "openPR");
+});
+
+test("mode change updates row in place without rebuilding tbody", () => {
+  const h = harness();
+  h.send({ type: "prepared", prepared: prepared() });
+  const rowBefore = h.get("versions").children[0];
+  const selectBefore = rowBefore.children[2].children[0];
+  selectBefore.value = "exact";
+  selectBefore.fire("change");
+  assert.equal(h.get("versions").children[0], rowBefore);
+  assert.equal(h.get("versions").children[0].children[2].children[0], selectBefore);
+  assert.equal(rowBefore.children[3].children[0].hidden, false);
+});
+
+test("saved choices are keyed by root and base_sha and revalidated against capabilities", () => {
+  const stale = harness({ key: "/other\0" + "b".repeat(40), choices: [["web\0package-0", { mode: "exact", version: "9.9.9", allow_prerelease: false }]] });
+  stale.send({ type: "prepared", prepared: prepared() });
+  assert.equal(stale.get("versions").children[0].children[2].children[0].value, "automatic");
+
+  const data = prepared(2);
+  data.units[0].direct_packages[0].can_select_version = false;
+  data.units[0].direct_packages[1].recommended_version = "";
+  const matching = harness({
+    key: `${data.root}\0${data.base_sha}`,
+    choices: [
+      ["web\0package-0", { mode: "exact", version: "1.2.3", allow_prerelease: false }],
+      ["web\0package-1", { mode: "gossip", version: "1.0.1", allow_prerelease: false }],
+    ],
+  });
+  matching.send({ type: "prepared", prepared: data });
+  assert.equal(matching.get("versions").children[0].children[2].children[0].value, "automatic");
+  assert.equal(matching.get("versions").children[1].children[2].children[0].value, "automatic");
+});
+
+test("non-npm prepared drafts render clean toolchain header without empty npm/Node labels", () => {
+  const h = harness();
+  h.send({
+    type: "prepared",
+    prepared: { ...prepared(), manager_version: "", runtime_version: "", manager_path: "" },
+  });
+  assert.equal(h.get("toolchain").textContent, "local tooling");
+  assert.equal(h.get("tool-path").hidden, true);
 });
 
 test("unavailable-only plans cannot generate an empty batch", () => {

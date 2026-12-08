@@ -1,21 +1,29 @@
 package com.hibouhq.hibou.ide
 
+import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import com.intellij.icons.AllIcons
 import com.intellij.ide.BrowserUtil
 import com.intellij.openapi.actionSystem.ActionManager
 import com.intellij.openapi.actionSystem.DefaultActionGroup
+import com.intellij.openapi.actionSystem.impl.SimpleDataContext
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.editor.Editor
+import com.intellij.openapi.editor.EditorFactory
+import com.intellij.openapi.editor.event.DocumentEvent
+import com.intellij.openapi.editor.event.DocumentListener
 import com.intellij.openapi.editor.markup.HighlighterLayer
 import com.intellij.openapi.editor.markup.HighlighterTargetArea
 import com.intellij.openapi.editor.markup.LineMarkerRendererEx
 import com.intellij.openapi.editor.markup.RangeHighlighter
 import com.intellij.openapi.fileEditor.FileEditorManager
+import com.intellij.openapi.fileEditor.FileEditorManagerEvent
 import com.intellij.openapi.fileEditor.FileEditorManagerListener
 import com.intellij.openapi.fileEditor.OpenFileDescriptor
 import com.intellij.openapi.project.DumbAware
 import com.intellij.openapi.project.Project
+import com.intellij.openapi.ui.ComboBox
+import com.intellij.openapi.ui.Messages
 import com.intellij.openapi.ui.popup.JBPopupFactory
 import com.intellij.openapi.util.Key
 import com.intellij.openapi.vfs.VirtualFile
@@ -26,42 +34,126 @@ import com.intellij.openapi.wm.ToolWindow
 import com.intellij.openapi.wm.ToolWindowFactory
 import com.intellij.ui.ColoredListCellRenderer
 import com.intellij.ui.JBColor
+import com.intellij.ui.SearchTextField
 import com.intellij.ui.SimpleTextAttributes
+import com.intellij.ui.components.JBCheckBox
+import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.JBList
 import com.intellij.ui.components.JBScrollPane
 import com.intellij.ui.content.ContentFactory
 import com.intellij.util.Consumer
+import com.intellij.util.ui.JBUI
 import com.redhat.devtools.lsp4ij.LSPIJUtils
+import java.awt.BorderLayout
+import java.awt.CardLayout
 import java.awt.Color
+import java.awt.Dimension
+import java.awt.FlowLayout
+import java.awt.Font
 import java.awt.Graphics
+import java.awt.GridBagConstraints
+import java.awt.GridBagLayout
 import java.awt.Rectangle
 import java.awt.event.MouseAdapter
 import java.awt.event.MouseEvent
+import javax.swing.BoxLayout
+import javax.swing.DefaultComboBoxModel
 import javax.swing.DefaultListModel
+import javax.swing.JButton
 import javax.swing.JList
+import javax.swing.JPanel
 import javax.swing.ListSelectionModel
+import javax.swing.SwingConstants
+import javax.swing.Timer
+import javax.swing.event.DocumentEvent as SwingDocumentEvent
+import javax.swing.event.DocumentListener as SwingDocumentListener
 
 private val severityOrder = listOf("critical", "high", "medium", "low", "info", "unknown")
+
+private val builtinPresets = listOf(
+    PresetItem("builtin:all", "All Open Findings", "builtin", JsonObject()),
+    PresetItem("builtin:crit-high", "Critical & High", "builtin", JsonObject().apply {
+        add("severity", JsonArray().apply { add("critical"); add("high") })
+    }),
+    PresetItem("builtin:secrets", "Secrets", "builtin", JsonObject().apply {
+        add("category", JsonArray().apply { add("secret") })
+    }),
+    PresetItem("builtin:kev", "KEV Exploitable", "builtin", JsonObject().apply {
+        addProperty("kev", true)
+    }),
+    PresetItem("builtin:fix", "Fix Available", "builtin", JsonObject().apply {
+        addProperty("fixAvailable", true)
+    }),
+    PresetItem("builtin:sast", "SAST", "builtin", JsonObject().apply {
+        add("category", JsonArray().apply { add("sast") })
+    }),
+    PresetItem("builtin:sca", "Dependencies", "builtin", JsonObject().apply {
+        add("category", JsonArray().apply { add("sca") })
+    }),
+    PresetItem("builtin:iac", "IaC", "builtin", JsonObject().apply {
+        add("category", JsonArray().apply { add("iac") })
+    }),
+)
+
+private data class PresetItem(
+    val id: String,
+    val name: String,
+    val scope: String, // builtin | org | user | local
+    val query: JsonObject,
+) {
+    override fun toString(): String = when (scope) {
+        "org" -> "$name [Team]"
+        "user" -> "$name [Personal]"
+        "local" -> "$name [Local]"
+        else -> name
+    }
+}
+
+private data class RepoChoice(val root: String, val label: String) {
+    override fun toString(): String = label
+}
+
+private data class FindingRow(
+    val header: String? = null,
+    val count: Int = 0,
+    val finding: JsonObject? = null,
+)
 
 /** "1 critical · 2 high" for the severities present. */
 internal fun countsLabel(counts: JsonObject?): String {
     if (counts == null) return ""
-    val parts = severityOrder.mapNotNull { s -> counts.get(s)?.asInt?.takeIf { it > 0 }?.let { "$it $s" } }
+    val parts = severityOrder.mapNotNull { s -> counts.get(s)?.asInt?.takeIf { it > 0 }?.let { "${formatCompactCount(it)} $s" } }
     return if (parts.isEmpty()) "no open findings" else parts.take(2).joinToString(" · ") + if (parts.size > 2) " …" else ""
 }
 
-internal fun statusText(st: JsonObject?): String = when (st?.str("state")) {
-    null, "" -> "hibou"
-    "unconfigured" -> "hibou: set server"
-    "signedOut" -> "hibou: sign in"
-    "untracked" -> "hibou: not tracked"
-    "noSnapshot" -> "hibou: no scan"
-    "error" -> "hibou: error"
-    else -> buildString {
-        append("hibou: ").append(countsLabel(st.obj("counts")))
-        st.obj("gate")?.let { g ->
-            append(" · gate ")
-            append(if (g.str("state") == "pending") "pending" else if (g.get("passed")?.asBoolean == true) "✓" else "✗")
+internal fun statusText(st: JsonObject?): String {
+    if (st == null) return "hibou"
+    val state = st.str("state")
+    val mode = st.str("mode")
+    val hasLocal = st.obj("local") != null
+    val localSuffix = if (hasLocal && mode != "local") " (local: ${countsLabel(st.obj("counts"))})" else ""
+    return when (state) {
+        "" -> "hibou"
+        "unset" -> "hibou: choose mode"
+        "setupNeeded" -> "hibou: setup fouine"
+        "noWorkspace" -> "hibou: open folder"
+        "untrusted" -> "hibou: trust project"
+        "unconfigured" -> "hibou: set server"
+        "signedOut" -> "hibou: sign in$localSuffix"
+        "untracked" -> "hibou: not tracked$localSuffix"
+        "noSnapshot" -> "hibou: no scan$localSuffix"
+        "error" -> "hibou: error$localSuffix"
+        else -> buildString {
+            append(if (mode == "local") "hibou (local): " else "hibou: ")
+            if (mode == "local" && st.obj("local")?.get("scanning")?.asBoolean == true) {
+                append("scanning…")
+            } else {
+                append(countsLabel(st.obj("counts")))
+            }
+            st.obj("gate")?.let { g ->
+                append(" · gate ")
+                append(if (g.str("state") == "pending") "pending" else if (g.get("passed")?.asBoolean == true) "✓" else "✗")
+            }
         }
     }
 }
@@ -81,7 +173,7 @@ class HibouStatusWidget(private val project: Project) : StatusBarWidget, StatusB
         bar = statusBar
         project.messageBus.connect(this).subscribe(HibouStatusListener.TOPIC, HibouStatusListener { update() })
         project.messageBus.connect(this).subscribe(FileEditorManagerListener.FILE_EDITOR_MANAGER, object : FileEditorManagerListener {
-            override fun selectionChanged(event: com.intellij.openapi.fileEditor.FileEditorManagerEvent) = update()
+            override fun selectionChanged(event: FileEditorManagerEvent) = update()
         })
         HibouProjectService.get(project).reloadStatus()
     }
@@ -98,7 +190,15 @@ class HibouStatusWidget(private val project: Project) : StatusBarWidget, StatusB
         listOfNotNull(
             st.str("message").takeIf { it.isNotEmpty() },
             st.obj("repo")?.let { "Repository: ${it.str("org")}/${it.str("repo")}" },
-            st.obj("snapshot")?.let { if (it.get("atHead")?.asBoolean == true) "Scan of this commit" else "Scan of ancestor ${it.str("commit").take(8)} on ${it.str("ref")}" },
+            st.obj("local")?.let {
+                val rules = it.get("ruleCount")?.asInt ?: 0
+                val files = it.get("filesScanned")?.asInt ?: 0
+                "Local engine (Fouine): $rules rules across $files files"
+            },
+            st.obj("snapshot")?.let {
+                if (it.get("atHead")?.asBoolean == true) "Scan of this commit"
+                else "Scan of ancestor ${it.str("commit").take(8)} on ${it.str("ref")}"
+            },
             st.obj("gate")?.let { "PR #${it.str("pr")}: gate ${it.str("state")}" },
             st.str("user").takeIf { it.isNotEmpty() }?.let { "Signed in as $it" },
         ).joinToString("\n")
@@ -106,8 +206,9 @@ class HibouStatusWidget(private val project: Project) : StatusBarWidget, StatusB
 
     override fun getClickConsumer(): Consumer<MouseEvent> = Consumer { e ->
         val group = ActionManager.getInstance().getAction("hibou.Menu") as DefaultActionGroup
+        val dataContext = SimpleDataContext.getProjectContext(project)
         JBPopupFactory.getInstance()
-            .createActionGroupPopup("hibou", group, com.intellij.openapi.actionSystem.DataContext.EMPTY_CONTEXT, JBPopupFactory.ActionSelectionAid.SPEEDSEARCH, true)
+            .createActionGroupPopup("hibou", group, dataContext, JBPopupFactory.ActionSelectionAid.SPEEDSEARCH, true)
             .showUnderneathOf(e.component)
     }
 
@@ -116,51 +217,569 @@ class HibouStatusWidget(private val project: Project) : StatusBarWidget, StatusB
     }
 }
 
-/** The Findings tool window: the repository's findings, most severe first. */
+/** The Findings tool window: Welcome onboarding, Local/Connected overview, presets, filters, and grouped findings. */
 class HibouToolWindowFactory : ToolWindowFactory, DumbAware {
     override fun createToolWindowContent(project: Project, toolWindow: ToolWindow) {
-        val model = DefaultListModel<JsonObject>()
-        val list = JBList(model).apply {
+        val service = HibouProjectService.get(project)
+        val cards = CardLayout()
+        val rootPanel = JPanel(cards)
+
+        // 1. Welcome card (first-run / unset mode)
+        val welcomeCard = JPanel(GridBagLayout()).apply {
+            val inner = JPanel().apply {
+                layout = BoxLayout(this, BoxLayout.Y_AXIS)
+                border = JBUI.Borders.empty(16)
+                val title = JBLabel("hibou Security", SwingConstants.LEFT).apply {
+                    font = font.deriveFont(Font.BOLD, font.size2D + 3f)
+                }
+                val subtitle = JBLabel("<html>Choose how to scan this workspace:<br/>• <b>Connect to Hibou</b> for central SCA/SAST/secrets snapshots, PR gates, and triage.<br/>• <b>Scan Locally</b> with Fouine right away — zero server required, nothing leaves your machine.</html>").apply {
+                    border = JBUI.Borders.empty(8, 0, 12, 0)
+                }
+                val buttons = JPanel(FlowLayout(FlowLayout.LEFT, 8, 0)).apply {
+                    add(JButton("Connect to Hibou").apply { addActionListener { ConnectAction.run(project) } })
+                    add(JButton("Scan Locally").apply { addActionListener { ScanLocallyAction.run(project) } })
+                }
+                add(title)
+                add(subtitle)
+                add(buttons)
+            }
+            add(inner, GridBagConstraints())
+        }
+
+        // 2. State / Setup / Untrusted / Error card
+        val stateTitle = JBLabel().apply { font = font.deriveFont(Font.BOLD) }
+        val stateMessage = JBLabel()
+        val stateButtons = JPanel(FlowLayout(FlowLayout.LEFT, 8, 0))
+        val stateCard = JPanel(GridBagLayout()).apply {
+            val box = JPanel().apply {
+                layout = BoxLayout(this, BoxLayout.Y_AXIS)
+                border = JBUI.Borders.empty(16)
+                add(stateTitle)
+                add(stateMessage.apply { border = JBUI.Borders.empty(6, 0, 10, 0) })
+                add(stateButtons)
+            }
+            add(box, GridBagConstraints())
+        }
+
+        // 3. Findings card
+        var selectedRoot: String = ""
+        var activeTab: String = "all" // all | high | secrets | suppressed
+        var groupBy: String = "file" // file | severity | rule
+        var remoteFindings: List<JsonObject> = emptyList()
+        var teamUserPresets: List<PresetItem> = emptyList()
+        var currentPresetQuery: JsonObject = JsonObject()
+
+        val bannerPanel = JPanel(BorderLayout(8, 0)).apply {
+            border = JBUI.Borders.empty(6, 10)
+            background = JBColor(Color(235, 243, 255), Color(38, 50, 68))
+            isVisible = false
+        }
+        val bannerText = JBLabel()
+        val bannerActionBtn = JButton("Sign In")
+        bannerPanel.add(bannerText, BorderLayout.CENTER)
+        bannerPanel.add(bannerActionBtn, BorderLayout.EAST)
+
+        val repoModel = DefaultComboBoxModel<RepoChoice>()
+        val repoCombo = ComboBox(repoModel).apply {
+            maximumSize = Dimension(260, 28)
+        }
+        val summaryLabel = JBLabel("hibou")
+        val refreshBtn = JButton(AllIcons.Actions.Refresh).apply {
+            toolTipText = "Refresh / Rescan"
+        }
+
+        val searchField = SearchTextField(false)
+        val tabCombo = ComboBox(arrayOf("All", "Critical & High", "Secrets", "Suppressed"))
+        val groupCombo = ComboBox(arrayOf("Group: File", "Group: Severity", "Group: Rule"))
+        val currentFileCheck = JBCheckBox("Current File", false)
+        val presetsBtn = JButton("Presets ▾")
+
+        val listModel = DefaultListModel<FindingRow>()
+        val list = JBList(listModel).apply {
             selectionMode = ListSelectionModel.SINGLE_SELECTION
-            cellRenderer = object : ColoredListCellRenderer<JsonObject>() {
-                override fun customizeCellRenderer(list: JList<out JsonObject>, f: JsonObject, index: Int, selected: Boolean, focus: Boolean) {
+            emptyText.text = "No open findings."
+            cellRenderer = object : ColoredListCellRenderer<FindingRow>() {
+                override fun customizeCellRenderer(
+                    list: JList<out FindingRow>,
+                    row: FindingRow,
+                    index: Int,
+                    selected: Boolean,
+                    focus: Boolean,
+                ) {
+                    val header = row.header
+                    if (header != null) {
+                        icon = AllIcons.Nodes.Folder
+                        append(header, SimpleTextAttributes.REGULAR_BOLD_ATTRIBUTES)
+                        append("  (${formatCompactCount(row.count)})", SimpleTextAttributes.GRAYED_ATTRIBUTES)
+                        return
+                    }
+                    val f = row.finding ?: return
+                    val suppressed = f.str("status") == "suppressed" || f.get("accepted")?.asBoolean == true
                     icon = when {
-                        f.str("status") == "suppressed" || f.get("accepted")?.asBoolean == true -> AllIcons.RunConfigurations.TestIgnored
+                        suppressed -> AllIcons.RunConfigurations.TestIgnored
                         f.str("severity") in setOf("critical", "high") -> AllIcons.General.Error
                         f.str("severity") == "medium" -> AllIcons.General.Warning
                         else -> AllIcons.General.Information
                     }
-                    append(f.str("title").ifEmpty { f.str("rule") })
+                    append(f.str("title").ifEmpty { f.str("rule").ifEmpty { f.str("ruleId") } })
                     val where = f.str("path").ifEmpty { f.str("component") }
                     val line = f.obj("range")?.obj("start")?.get("line")?.asInt
-                    append("  $where${if (f.str("uri").isNotEmpty() && line != null) ":${line + 1}" else ""}", SimpleTextAttributes.GRAYED_ATTRIBUTES)
-                    if (f.get("edited")?.asBoolean == true) append("  changed since scan", SimpleTextAttributes.GRAYED_ITALIC_ATTRIBUTES)
+                    if (where.isNotEmpty()) {
+                        append("  $where${if (f.str("uri").isNotEmpty() && line != null) ":${line + 1}" else ""}", SimpleTextAttributes.GRAYED_ATTRIBUTES)
+                    }
+                    if (f.str("provenance") == "local") {
+                        append("  [Local]", SimpleTextAttributes.REGULAR_ITALIC_ATTRIBUTES)
+                    }
+                    if (f.get("verified")?.asBoolean == true) {
+                        append("  [Verified Live]", SimpleTextAttributes.ERROR_ATTRIBUTES)
+                    }
+                    if (f.get("edited")?.asBoolean == true) {
+                        append("  changed since scan", SimpleTextAttributes.GRAYED_ITALIC_ATTRIBUTES)
+                    }
+                    val hops = f.getAsJsonArray("codeFlow")?.size() ?: 0
+                    if (hops > 0) {
+                        append("  [$hops flow step${if (hops == 1) "" else "s"}]", SimpleTextAttributes.GRAYED_ATTRIBUTES)
+                    }
                 }
             }
-            addMouseListener(object : MouseAdapter() {
-                override fun mouseClicked(e: MouseEvent) {
-                    if (e.clickCount == 2) selectedValue?.let { open(project, it) }
-                }
-            })
         }
-        val content = ContentFactory.getInstance().createContent(JBScrollPane(list), "Findings", false)
-        toolWindow.contentManager.addContent(content)
 
-        fun reload() {
-            HibouProjectService.get(project).server()
-                .thenCompose { it?.findings(JsonObject()) }
+        val detailBanner = JPanel(FlowLayout(FlowLayout.LEFT, 8, 2)).apply {
+            isVisible = false
+        }
+
+        fun updateDetail(finding: JsonObject?) {
+            detailBanner.removeAll()
+            if (finding == null) {
+                detailBanner.isVisible = false
+                detailBanner.revalidate()
+                return
+            }
+            val metaParts = mutableListOf<String>()
+            finding.get("cvss")?.takeIf { it.isJsonPrimitive }?.asString?.takeIf { it.isNotEmpty() }?.let { metaParts += "CVSS $it" }
+            finding.get("epss")?.takeIf { it.isJsonPrimitive }?.asDouble?.let { metaParts += "EPSS ${(it * 100).let { p -> "%.1f%%".format(java.util.Locale.ROOT, p) }}" }
+            val advisory = finding.str("advisoryId")
+            if (advisory.isNotEmpty() && !isRawUuid(advisory)) metaParts += advisory
+            if (metaParts.isNotEmpty()) {
+                detailBanner.add(JBLabel(metaParts.joinToString(" · ")))
+            }
+            val flow = finding.getAsJsonArray("codeFlow")
+            if (flow != null && flow.size() > 0) {
+                flow.forEachIndexed { idx, el ->
+                    val step = el.asJsonObject
+                    val uri = step.str("uri")
+                    val path = step.str("path").ifEmpty { uri.substringAfterLast('/') }
+                    val line = step.obj("range")?.obj("start")?.get("line")?.asInt ?: 0
+                    val btn = JButton("${idx + 1}. $path:${line + 1}").apply {
+                        isBorderPainted = false
+                        isContentAreaFilled = false
+                        addActionListener {
+                            val file = LSPIJUtils.findResourceFor(uri) ?: return@addActionListener
+                            OpenFileDescriptor(project, file, line, 0).navigate(true)
+                        }
+                    }
+                    detailBanner.add(btn)
+                }
+            }
+            detailBanner.isVisible = detailBanner.componentCount > 0
+            detailBanner.revalidate()
+            detailBanner.repaint()
+        }
+
+        fun rebuildList() {
+            val activeFile = if (currentFileCheck.isSelected) {
+                FileEditorManager.getInstance(project).selectedFiles.firstOrNull()?.path?.replace('\\', '/')?.lowercase()
+            } else null
+            val queryText = searchField.text.trim().lowercase()
+
+            val filtered = remoteFindings.filter { f ->
+                val sev = f.str("severity").lowercase()
+                val cat = f.str("category").lowercase()
+                val suppressed = f.str("status") == "suppressed" || f.get("accepted")?.asBoolean == true
+                when (activeTab) {
+                    "high" -> !suppressed && sev in setOf("critical", "high")
+                    "secrets" -> !suppressed && cat == "secret"
+                    "suppressed" -> suppressed
+                    else -> HibouSettings.get().state.showSuppressed || !suppressed
+                }
+            }.filter { f ->
+                if (activeFile != null) {
+                    val uriPath = runCatching { java.net.URI(f.str("uri")).path }.getOrDefault(f.str("path")).replace('\\', '/').lowercase()
+                    uriPath == activeFile || (f.str("path").isNotEmpty() && activeFile.endsWith("/" + f.str("path").replace('\\', '/').lowercase()))
+                } else true
+            }.filter { f ->
+                if (currentPresetQuery.get("kev")?.asBoolean == true && f.get("kev")?.asBoolean != true) return@filter false
+                if (currentPresetQuery.get("fixAvailable")?.asBoolean == true && f.get("fixAvailable")?.asBoolean != true) return@filter false
+                val presetSev = currentPresetQuery.getAsJsonArray("severity")?.map { it.asString.lowercase() }?.toSet()
+                if (presetSev != null && presetSev.isNotEmpty() && f.str("severity").lowercase() !in presetSev) return@filter false
+                val presetCat = currentPresetQuery.getAsJsonArray("category")?.map { it.asString.lowercase() }?.toSet()
+                if (presetCat != null && presetCat.isNotEmpty() && f.str("category").lowercase() !in presetCat) return@filter false
+                if (queryText.isNotEmpty()) {
+                    val hay = listOf(f.str("title"), f.str("rule"), f.str("ruleId"), f.str("path"), f.str("component")).joinToString(" ").lowercase()
+                    hay.contains(queryText)
+                } else true
+            }
+
+            service.activeFindings = remoteFindings
+            listModel.clear()
+            if (filtered.isEmpty()) {
+                val scanning = service.statuses.firstOrNull()?.obj("local")?.get("scanning")?.asBoolean == true
+                list.emptyText.text = when {
+                    scanning -> "Scanning workspace…"
+                    remoteFindings.isEmpty() -> "No open findings."
+                    else -> "Nothing matches the filter."
+                }
+                updateDetail(null)
+                return
+            }
+
+            val grouped: Map<String, List<JsonObject>> = when (groupBy) {
+                "severity" -> filtered.groupBy { it.str("severity").ifEmpty { "unknown" }.replaceFirstChar(Char::uppercase) }
+                "rule" -> filtered.groupBy { it.str("rule").ifEmpty { it.str("ruleId").ifEmpty { it.str("title") } } }
+                else -> filtered.groupBy { it.str("path").ifEmpty { it.str("component").ifEmpty { "Repository" } } }
+            }
+            for ((groupKey, items) in grouped) {
+                listModel.addElement(FindingRow(header = groupKey, count = items.size))
+                for (item in items) {
+                    listModel.addElement(FindingRow(finding = item))
+                }
+            }
+        }
+
+        fun fetchFindings() {
+            val mode = service.activeMode
+            if (mode == "local") {
+                val params = JsonObject().apply {
+                    if (selectedRoot.isNotEmpty()) addProperty("root", selectedRoot)
+                }
+                service.server()
+                    .thenCompose { it?.fouineFindings(params) ?: java.util.concurrent.CompletableFuture.completedFuture(null) }
+                    .thenAccept { res ->
+                        ApplicationManager.getApplication().invokeLater {
+                            remoteFindings = res?.getAsJsonArray("findings")?.map { it.asJsonObject }.orEmpty()
+                            rebuildList()
+                        }
+                    }
+                return
+            }
+            val params = JsonObject().apply {
+                if (selectedRoot.isNotEmpty()) addProperty("root", selectedRoot)
+            }
+            service.server()
+                .thenCompose { it?.findings(params) ?: java.util.concurrent.CompletableFuture.completedFuture(null) }
                 .thenAccept { res ->
                     ApplicationManager.getApplication().invokeLater {
-                        model.clear()
-                        res?.getAsJsonArray("findings")?.forEach { model.addElement(it.asJsonObject) }
+                        remoteFindings = res?.getAsJsonArray("findings")?.map { it.asJsonObject }.orEmpty()
+                        rebuildList()
                     }
                 }
         }
-        project.messageBus.connect(content).subscribe(HibouStatusListener.TOPIC, HibouStatusListener { reload() })
-        reload()
+
+        fun refreshPresetsMenu() {
+            if (!service.isLocalMode() && service.supports("hibou/presets")) {
+                val params = JsonObject().apply {
+                    if (selectedRoot.isNotEmpty()) addProperty("root", selectedRoot)
+                }
+                service.server()
+                    .thenCompose { it?.presets(params) ?: java.util.concurrent.CompletableFuture.completedFuture(null) }
+                    .thenAccept { res ->
+                        val items = res?.getAsJsonArray("presets")?.mapNotNull { el ->
+                            val o = el.asJsonObject
+                            val id = o.str("id")
+                            val name = o.str("name")
+                            val scope = o.str("scope").ifEmpty { "user" }
+                            val q = o.obj("query") ?: JsonObject()
+                            if (name.isNotEmpty()) PresetItem(id, name, scope, q) else null
+                        }.orEmpty()
+                        teamUserPresets = items
+                    }
+            } else {
+                teamUserPresets = emptyList()
+            }
+        }
+
+        presetsBtn.addActionListener {
+            val localPresets = service.localPresets().map { o ->
+                PresetItem(o.str("id"), o.str("name"), "local", o.obj("query") ?: JsonObject())
+            }
+            val allPresets = builtinPresets + teamUserPresets + localPresets
+            val options = allPresets.map { it.toString() } + listOf("Save Current Filter as Preset…", "Delete a Saved Preset…")
+            JBPopupFactory.getInstance()
+                .createPopupChooserBuilder(options)
+                .setTitle("Filter Presets")
+                .setItemChosenCallback { chosen ->
+                    when (chosen) {
+                        "Save Current Filter as Preset…" -> {
+                            val name = Messages.showInputDialog(project, "Preset name:", "Save Filter Preset", null)?.trim()
+                            if (!name.isNullOrEmpty()) {
+                                val queryToSave = JsonObject().apply {
+                                    when (activeTab) {
+                                        "high" -> add("severity", JsonArray().apply { add("critical"); add("high") })
+                                        "secrets" -> add("category", JsonArray().apply { add("secret") })
+                                    }
+                                    if (searchField.text.trim().isNotEmpty()) addProperty("search", searchField.text.trim())
+                                }
+                                val canRemote = !service.isLocalMode() && service.supports("hibou/presetSave")
+                                val scopeChoice = if (canRemote) {
+                                    val idx = Messages.showDialog(project, "Where should this preset be saved?", "Save Preset Scope", arrayOf("Local IDE", "Personal (Hibou)", "Team (Org)"), 0, null)
+                                    when (idx) {
+                                        1 -> "user"
+                                        2 -> "org"
+                                        0 -> "local"
+                                        else -> null
+                                    }
+                                } else "local"
+                                if (scopeChoice == "local") {
+                                    service.saveLocalPreset(name, queryToSave)
+                                } else if (scopeChoice != null) {
+                                    val req = JsonObject().apply {
+                                        addProperty("name", name)
+                                        addProperty("scope", scopeChoice)
+                                        if (selectedRoot.isNotEmpty()) addProperty("root", selectedRoot)
+                                        add("query", queryToSave)
+                                    }
+                                    service.server()
+                                        .thenCompose { it?.presetSave(req) ?: java.util.concurrent.CompletableFuture.completedFuture(null) }
+                                        .thenAccept { refreshPresetsMenu() }
+                                }
+                            }
+                        }
+                        "Delete a Saved Preset…" -> {
+                            val deletable = (teamUserPresets + localPresets)
+                            if (deletable.isEmpty()) {
+                                Messages.showInfoMessage(project, "No saved local or server presets to delete.", "Delete Preset")
+                            } else {
+                                JBPopupFactory.getInstance()
+                                    .createPopupChooserBuilder(deletable)
+                                    .setTitle("Select Preset to Delete")
+                                    .setItemChosenCallback { target ->
+                                        if (target.scope == "local") {
+                                            service.deleteLocalPreset(target.id)
+                                        } else if (service.supports("hibou/presetDelete")) {
+                                            val req = JsonObject().apply {
+                                                addProperty("id", target.id)
+                                                if (selectedRoot.isNotEmpty()) addProperty("root", selectedRoot)
+                                            }
+                                            service.server()
+                                                .thenCompose { it?.presetDelete(req) ?: java.util.concurrent.CompletableFuture.completedFuture(null) }
+                                                .thenAccept { refreshPresetsMenu() }
+                                        }
+                                    }
+                                    .createPopup()
+                                    .showUnderneathOf(presetsBtn)
+                            }
+                        }
+                        else -> {
+                            val picked = allPresets.firstOrNull { it.toString() == chosen } ?: return@setItemChosenCallback
+                            currentPresetQuery = picked.query
+                            if (picked.id == "builtin:all") {
+                                activeTab = "all"
+                                tabCombo.selectedIndex = 0
+                                searchField.text = ""
+                            } else {
+                                val s = picked.query.str("search")
+                                if (s.isNotEmpty()) searchField.text = s
+                            }
+                            rebuildList()
+                        }
+                    }
+                }
+                .createPopup()
+                .showUnderneathOf(presetsBtn)
+        }
+
+        repoCombo.addActionListener {
+            val sel = repoCombo.selectedItem as? RepoChoice ?: return@addActionListener
+            if (sel.root != selectedRoot) {
+                selectedRoot = sel.root
+                fetchFindings()
+                refreshPresetsMenu()
+            }
+        }
+        tabCombo.addActionListener {
+            activeTab = when (tabCombo.selectedIndex) {
+                1 -> "high"
+                2 -> "secrets"
+                3 -> "suppressed"
+                else -> "all"
+            }
+            rebuildList()
+        }
+        groupCombo.addActionListener {
+            groupBy = when (groupCombo.selectedIndex) {
+                1 -> "severity"
+                2 -> "rule"
+                else -> "file"
+            }
+            rebuildList()
+        }
+        currentFileCheck.addActionListener { rebuildList() }
+        searchField.addDocumentListener(object : SwingDocumentListener {
+            override fun insertUpdate(e: SwingDocumentEvent?) = rebuildList()
+            override fun removeUpdate(e: SwingDocumentEvent?) = rebuildList()
+            override fun changedUpdate(e: SwingDocumentEvent?) = rebuildList()
+        })
+        refreshBtn.addActionListener {
+            if (service.isLocalMode()) {
+                service.server().thenCompose { it?.fouineRescan() ?: java.util.concurrent.CompletableFuture.completedFuture(null) }
+                    .thenAccept { fetchFindings() }
+            } else {
+                service.server().thenCompose { it?.refresh() ?: java.util.concurrent.CompletableFuture.completedFuture(null) }
+                    .thenAccept { list -> list?.let(service::setStatuses); fetchFindings() }
+            }
+        }
+        list.addListSelectionListener {
+            if (!it.valueIsAdjusting) {
+                updateDetail(list.selectedValue?.finding)
+            }
+        }
+        list.addMouseListener(object : MouseAdapter() {
+            override fun mouseClicked(e: MouseEvent) {
+                if (e.clickCount == 2) list.selectedValue?.finding?.let { openFinding(project, it) }
+            }
+        })
+
+        val headerRow = JPanel(BorderLayout(8, 4)).apply {
+            border = JBUI.Borders.empty(4, 8)
+            val left = JPanel(FlowLayout(FlowLayout.LEFT, 6, 0)).apply {
+                add(repoCombo)
+                add(summaryLabel)
+            }
+            add(left, BorderLayout.CENTER)
+            add(refreshBtn, BorderLayout.EAST)
+        }
+        val filterRow = JPanel(FlowLayout(FlowLayout.LEFT, 6, 2)).apply {
+            border = JBUI.Borders.empty(0, 6, 4, 6)
+            searchField.preferredSize = Dimension(180, 26)
+            add(searchField)
+            add(tabCombo)
+            add(groupCombo)
+            add(presetsBtn)
+            add(currentFileCheck)
+        }
+        val topBox = JPanel().apply {
+            layout = BoxLayout(this, BoxLayout.Y_AXIS)
+            add(bannerPanel)
+            add(headerRow)
+            add(filterRow)
+        }
+        val findingsCard = JPanel(BorderLayout()).apply {
+            add(topBox, BorderLayout.NORTH)
+            add(JBScrollPane(list), BorderLayout.CENTER)
+            add(detailBanner, BorderLayout.SOUTH)
+        }
+
+        rootPanel.add(welcomeCard, "welcome")
+        rootPanel.add(stateCard, "state")
+        rootPanel.add(findingsCard, "findings")
+
+        val content = ContentFactory.getInstance().createContent(rootPanel, "Findings", false)
+        toolWindow.contentManager.addContent(content)
+
+        fun renderStatus() {
+            val allStatuses = service.statuses
+            val primary = allStatuses.firstOrNull()
+            val mode = service.activeMode
+            val stState = primary?.str("state").orEmpty()
+
+            if (mode == "unset" || (mode.isEmpty() && stState.isEmpty())) {
+                cards.show(rootPanel, "welcome")
+                return
+            }
+
+            if (stState in setOf("setupNeeded", "untrusted", "noWorkspace", "unconfigured") || (stState == "error" && primary?.obj("local") == null)) {
+                stateTitle.text = when (stState) {
+                    "setupNeeded" -> "Fouine Setup Required"
+                    "untrusted" -> "Project Not Trusted"
+                    "unconfigured" -> "Server URL Needed"
+                    "noWorkspace" -> "No Project Open"
+                    else -> "hibou Language Server Error"
+                }
+                stateMessage.text = primary?.str("message")?.ifEmpty { "Check settings or logs for details." } ?: ""
+                stateButtons.removeAll()
+                when (stState) {
+                    "setupNeeded" -> {
+                        stateButtons.add(JButton("Set Fouine Path…").apply { addActionListener { SetFouinePathAction.ask(project) } })
+                        stateButtons.add(JButton("Connect to Hibou").apply { addActionListener { ConnectAction.run(project) } })
+                    }
+                    "unconfigured" -> {
+                        stateButtons.add(JButton("Set Server URL…").apply { addActionListener { SetServerAction.ask(project) } })
+                        stateButtons.add(JButton("Scan Locally Instead").apply { addActionListener { ScanLocallyAction.run(project) } })
+                    }
+                    else -> {
+                        stateButtons.add(JButton("Restart Language Server").apply { addActionListener { service.restart() } })
+                    }
+                }
+                stateButtons.revalidate()
+                stateButtons.repaint()
+                cards.show(rootPanel, "state")
+                return
+            }
+
+            // Show Findings card (with calm local fallback banner if Connected Mode has local analysis)
+            val labels = formatRepoLabels(allStatuses)
+            val choices = allStatuses.map { s ->
+                val r = s.str("root")
+                RepoChoice(r, labels[r] ?: r)
+            }
+            repoModel.removeAllElements()
+            choices.forEach(repoModel::addElement)
+            if (choices.isNotEmpty()) {
+                val match = choices.firstOrNull { it.root == selectedRoot } ?: choices.first()
+                selectedRoot = match.root
+                repoCombo.selectedItem = match
+            }
+            repoCombo.isVisible = choices.isNotEmpty()
+
+            val activeStatus = allStatuses.firstOrNull { it.str("root") == selectedRoot } ?: primary
+            val hasLocalFallback = activeStatus?.obj("local") != null && activeStatus.str("mode") != "local" && activeStatus.str("state") in setOf("signedOut", "untracked", "noSnapshot", "error")
+            if (hasLocalFallback) {
+                bannerPanel.isVisible = true
+                when (activeStatus?.str("state")) {
+                    "signedOut" -> {
+                        bannerText.text = "Showing local Fouine findings — sign in to view central scans & PR gates."
+                        bannerActionBtn.isVisible = true
+                        bannerActionBtn.text = "Sign In"
+                        bannerActionBtn.actionListeners.forEach(bannerActionBtn::removeActionListener)
+                        bannerActionBtn.addActionListener {
+                            ServerUrl.resolve()?.let { srv -> ApplicationManager.getApplication().executeOnPooledThread { SignInAction.signIn(project, srv) } }
+                        }
+                    }
+                    "untracked" -> {
+                        bannerText.text = "Showing local Fouine findings — repository is not onboarded on Hibou."
+                        bannerActionBtn.isVisible = false
+                    }
+                    "noSnapshot" -> {
+                        bannerText.text = "Showing local Fouine findings — waiting for first server scan."
+                        bannerActionBtn.isVisible = false
+                    }
+                    else -> {
+                        bannerText.text = "Showing local Fouine findings (offline / server unreachable)."
+                        bannerActionBtn.isVisible = false
+                    }
+                }
+            } else {
+                bannerPanel.isVisible = false
+            }
+
+            summaryLabel.text = statusText(activeStatus)
+            cards.show(rootPanel, "findings")
+            fetchFindings()
+            refreshPresetsMenu()
+        }
+
+        project.messageBus.connect(content).subscribe(HibouStatusListener.TOPIC, HibouStatusListener {
+            ApplicationManager.getApplication().invokeLater { renderStatus() }
+        })
+        project.messageBus.connect(content).subscribe(FileEditorManagerListener.FILE_EDITOR_MANAGER, object : FileEditorManagerListener {
+            override fun selectionChanged(event: FileEditorManagerEvent) {
+                if (currentFileCheck.isSelected) rebuildList()
+            }
+        })
+        renderStatus()
     }
 
-    private fun open(project: Project, f: JsonObject) {
+    private fun openFinding(project: Project, f: JsonObject) {
         val uri = f.str("uri")
         if (uri.isEmpty()) {
             f.str("webUrl").takeIf { it.isNotEmpty() }?.let(BrowserUtil::browse)
@@ -187,11 +806,14 @@ object HibouCoverage {
 
     fun render(project: Project, editor: Editor) {
         clear(editor)
-        if (!HibouSettings.get().state.coverageEnabled) return
+        val settings = HibouSettings.get().state
+        if (!settings.coverageEnabled) return
+        val svc = HibouProjectService.get(project)
+        if (svc.isLocalMode() || !svc.supports("hibou/coverage")) return
         val file: VirtualFile = editor.virtualFile ?: return
         val params = JsonObject().apply { addProperty("uri", LSPIJUtils.toUriAsString(file)) }
-        HibouProjectService.get(project).server()
-            .thenCompose { it?.coverage(params) }
+        svc.server()
+            .thenCompose { it?.coverage(params) ?: java.util.concurrent.CompletableFuture.completedFuture(null) }
             .thenAccept { res ->
                 if (res == null) return@thenAccept
                 ApplicationManager.getApplication().invokeLater {
@@ -235,7 +857,35 @@ object HibouCoverage {
 }
 
 class HibouCoverageEditorListener(private val project: Project) : FileEditorManagerListener {
+    @Volatile
+    private var subscribed = false
+
+    private val debounce = Timer(600) {
+        if (!project.isDisposed && HibouSettings.get().state.coverageEnabled) {
+            HibouCoverage.refreshAll(project)
+        }
+    }.apply { isRepeats = false }
+
+    private fun ensureSubscribed() {
+        if (subscribed) return
+        subscribed = true
+        val parent = HibouProjectService.get(project)
+        project.messageBus.connect(parent).subscribe(HibouStatusListener.TOPIC, HibouStatusListener {
+            ApplicationManager.getApplication().invokeLater {
+                if (!project.isDisposed && HibouSettings.get().state.coverageEnabled) {
+                    HibouCoverage.refreshAll(project)
+                }
+            }
+        })
+        EditorFactory.getInstance().eventMulticaster.addDocumentListener(object : DocumentListener {
+            override fun documentChanged(event: DocumentEvent) {
+                if (HibouSettings.get().state.coverageEnabled) debounce.restart()
+            }
+        }, parent)
+    }
+
     override fun fileOpened(source: FileEditorManager, file: VirtualFile) {
+        ensureSubscribed()
         source.getAllEditors(file).filterIsInstance<com.intellij.openapi.fileEditor.TextEditor>().forEach { HibouCoverage.render(project, it.editor) }
     }
 }

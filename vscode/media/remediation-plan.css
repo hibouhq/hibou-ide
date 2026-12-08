@@ -43,6 +43,10 @@ td input[type="text"] { width: 160px; }
 .pagination { justify-content: flex-end; margin-top: 14px; font-size: 12px; color: var(--vscode-descriptionForeground); }
 .result { padding: 12px 16px; border: 1px solid var(--vscode-panel-border); }
 .result p { margin: 4px 0; }
+.summary { font-size: 12px; color: var(--vscode-descriptionForeground); margin: 6px 0 10px; font-family: var(--vscode-editor-font-family); }
+.actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0; }
+.managed-card { margin: 14px 0; padding: 12px 14px; border-left: 3px solid var(--vscode-focusBorder); background: var(--vscode-textCodeBlock-background); }
+.managed-card .eyebrow { margin-top: 0; }
 #error { color: var(--vscode-errorForeground); white-space: pre-wrap; overflow-wrap: anywhere; }
 #major-warning { color: var(--vscode-editorWarning-foreground); }
 footer { justify-content: flex-end; position: fixed; bottom: 0; left: 0; right: 0; padding: 14px 32px; border-top: 1px solid var(--vscode-panel-border); background: var(--vscode-editor-background); }

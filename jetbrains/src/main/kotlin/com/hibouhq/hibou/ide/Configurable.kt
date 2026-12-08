@@ -1,15 +1,19 @@
 package com.hibouhq.hibou.ide
 
+import com.intellij.openapi.fileChooser.FileChooserDescriptorFactory
 import com.intellij.openapi.options.BoundConfigurable
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.project.ProjectManager
 import com.intellij.openapi.ui.DialogPanel
 import com.intellij.openapi.ui.ValidationInfo
 import com.intellij.ui.dsl.builder.bindIntText
+import com.intellij.ui.dsl.builder.bindItem
 import com.intellij.ui.dsl.builder.bindSelected
 import com.intellij.ui.dsl.builder.bindText
 import com.intellij.ui.dsl.builder.columns
 import com.intellij.ui.dsl.builder.panel
+import javax.swing.DefaultListCellRenderer
+import javax.swing.JList
 
 /** Settings › Tools › hibou. */
 class HibouConfigurable(private val project: Project) : BoundConfigurable("hibou") {
@@ -17,11 +21,45 @@ class HibouConfigurable(private val project: Project) : BoundConfigurable("hibou
     private val proj = HibouProjectSettings.get(project).state
 
     override fun createPanel(): DialogPanel = panel {
-        group("Server") {
+        group("Mode") {
+            row("Analysis mode:") {
+                comboBox(
+                    listOf("", "local", "connected"),
+                    renderer = object : DefaultListCellRenderer() {
+                        override fun getListCellRendererComponent(
+                            list: JList<*>?,
+                            value: Any?,
+                            index: Int,
+                            isSelected: Boolean,
+                            cellHasFocus: Boolean,
+                        ) = super.getListCellRendererComponent(list, value, index, isSelected, cellHasFocus).apply {
+                            text = when (value) {
+                                "local" -> "Local (Fouine only)"
+                                "connected" -> "Connected (Hibou server + local fallback)"
+                                else -> "Ask on welcome screen"
+                            }
+                        }
+                    },
+                ).bindItem({ app.mode.orEmpty() }, { app.mode = it.orEmpty() })
+            }
+            row {
+                checkBox("Keep local analysis active in Connected Mode").bindSelected(
+                    { app.localAnalysisEnabled },
+                    { app.localAnalysisEnabled = it },
+                ).comment("Runs local Fouine diagnostics offline or before a server snapshot exists (uses the server-distributed Fouine binary).")
+            }
+            row {
+                checkBox("Include agent and linked git worktrees").bindSelected(
+                    { app.includeWorktrees },
+                    { app.includeWorktrees = it },
+                ).comment("When unchecked, ephemeral agent worktrees (.claude/worktrees, .worktrees, etc.) are hidden.")
+            }
+        }
+        group("Connected Server") {
             row("Server URL:") {
                 textField().columns(40)
                     .bindText({ app.server.orEmpty() }, { app.server = ServerUrl.normalize(it).orEmpty() })
-                    .comment("Empty uses HIBOU_SERVER or the server from <code>hibou login</code>. The plugin runs the language server binary this server serves.")
+                    .comment("Empty uses HIBOU_SERVER or the server from <code>hibou login</code>. The plugin runs binaries served by this server.")
                     .validationOnApply {
                         val v = it.text.trim()
                         when {
@@ -32,10 +70,33 @@ class HibouConfigurable(private val project: Project) : BoundConfigurable("hibou
                         }
                     }
             }
-            row("Binary path:") {
-                textField().columns(40)
+            row("hibou binary path:") {
+                textFieldWithBrowseDescriptor(
+                    "Select hibou Binary",
+                    null,
+                    project,
+                    FileChooserDescriptorFactory.createSingleFileNoJarsDescriptor(),
+                ).columns(40)
                     .bindText({ app.binaryPath.orEmpty() }, { app.binaryPath = it.trim() })
-                    .comment("Optional: a local <code>hibou</code> binary instead of the one downloaded from the server.")
+                    .comment("Optional: local <code>hibou</code> binary override instead of downloading from the server.")
+            }
+        }
+        group("Local Engine (Fouine)") {
+            row("fouine binary path:") {
+                textFieldWithBrowseDescriptor(
+                    "Select fouine Binary",
+                    null,
+                    project,
+                    FileChooserDescriptorFactory.createSingleFileNoJarsDescriptor(),
+                ).columns(40)
+                    .bindText({ app.fouinePath.orEmpty() }, { app.fouinePath = it.trim() })
+                    .comment("Optional override. Local Mode checks this path, PATH, local cache, then GitHub Releases (if enabled below).")
+            }
+            row {
+                checkBox("Automatically download Fouine from GitHub Releases in Local Mode").bindSelected(
+                    { app.fouineAutoDownload },
+                    { app.fouineAutoDownload = it },
+                ).comment("Only applies in Local Mode. Connected Mode always downloads binaries from your Hibou server.")
             }
         }
         group("Findings") {
@@ -48,10 +109,6 @@ class HibouConfigurable(private val project: Project) : BoundConfigurable("hibou
             row {
                 checkBox("Show line coverage in the gutter").bindSelected({ app.coverageEnabled }, { app.coverageEnabled = it })
                     .comment("The hibou server reads the file from your forge to answer.")
-            }
-            row {
-                checkBox("Allow checking staged changes for secrets").bindSelected({ app.secretCheckEnabled }, { app.secretCheckEnabled = it })
-                    .comment("Sends your staged diff to the hibou server, which scans it and stores nothing.")
             }
         }
         group("This Project") {
@@ -66,10 +123,39 @@ class HibouConfigurable(private val project: Project) : BoundConfigurable("hibou
     }
 
     override fun apply() {
+        val prevMode = app.mode.orEmpty()
+        val prevServer = app.server.orEmpty()
+        val prevBinary = app.binaryPath.orEmpty()
+        val prevFouinePath = app.fouinePath.orEmpty()
+        val prevFouineAuto = app.fouineAutoDownload
+        val prevLocalAnalysis = app.localAnalysisEnabled
+        val prevWorktrees = app.includeWorktrees
+        val prevPoll = app.pollSeconds
+        val prevSuppressed = app.showSuppressed
+        val prevOrg = proj.org.orEmpty()
+        val prevRepo = proj.repo.orEmpty()
+
         super.apply()
+
+        val restartNeeded =
+            prevMode != app.mode.orEmpty() ||
+                prevServer != app.server.orEmpty() ||
+                prevBinary != app.binaryPath.orEmpty() ||
+                prevFouinePath != app.fouinePath.orEmpty() ||
+                prevFouineAuto != app.fouineAutoDownload ||
+                prevLocalAnalysis != app.localAnalysisEnabled ||
+                prevWorktrees != app.includeWorktrees ||
+                prevPoll != app.pollSeconds ||
+                prevSuppressed != app.showSuppressed ||
+                prevOrg != proj.org.orEmpty() ||
+                prevRepo != proj.repo.orEmpty()
+
         for (p in ProjectManager.getInstance().openProjects) {
-            HibouProjectService.get(p).restart()
-            HibouCoverage.refreshAll(p)
+            if (restartNeeded) {
+                HibouProjectService.get(p).restart()
+            } else {
+                HibouCoverage.refreshAll(p)
+            }
         }
     }
 }

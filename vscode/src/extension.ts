@@ -4,8 +4,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import * as vscode from "vscode";
 import { LanguageClient, LanguageClientOptions, ResponseError, ServerOptions, State, WorkspaceEdit } from "vscode-languageclient/node";
-import { resolveBinary } from "./binary";
-import { Status, statusBar, statusForPath } from "./format";
+import { FouineSetupNeededError, resolveBinary, resolveFouineBinary } from "./binary";
+import { isEphemeralWorktreePath, LocalEngineStatus, sortStatuses, Status, statusBar, statusForPath } from "./format";
 import { FindingsPanel } from "./panel";
 import { isInsecureRemote, normalizeServer } from "./platform";
 import { DependencyPatchReview } from "./remediation";
@@ -18,6 +18,19 @@ const loginUnsupported = -32901;
  * ships with each hibou release while the extension updates from the stores,
  * so it must cope with older and newer servers (PROTOCOL.md). */
 export const supportedProtocol = 1;
+
+export type ExtensionMode = "unset" | "local" | "connected";
+
+interface LocalLspStatus {
+  root: string;
+  state: "starting" | "ready" | "error";
+  engineVersion?: string;
+  ruleCount?: number;
+  indexedFiles?: number;
+  lastScanMs?: number;
+  counts?: Record<string, number>;
+  message?: string;
+}
 
 let ext: Extension | undefined;
 
@@ -33,6 +46,7 @@ export async function deactivate(): Promise<void> {
 class Extension {
   private client: LanguageClient | undefined;
   private server: string | undefined;
+  private mode: ExtensionMode = "unset";
   private statuses: Status[] = [];
   private readonly log: vscode.LogOutputChannel;
   private readonly statusItem: vscode.StatusBarItem;
@@ -40,8 +54,9 @@ class Extension {
   private readonly coverage: CoverageGutter;
   private readonly dependencyPatches: DependencyPatchReview;
   private schemaRegistered = false;
-  /** hibou/* requests the running server advertised at initialize. */
+  /** hibou/* or fouine/* requests the running server advertised at initialize. */
   private serverRequests = new Set<string>();
+  private gitSubs: vscode.Disposable[] = [];
 
   constructor(private readonly context: vscode.ExtensionContext) {
     this.log = vscode.window.createOutputChannel("hibou", { log: true });
@@ -53,14 +68,19 @@ class Extension {
       () => this.current(),
       (request) => this.serverRequests.has(request),
       () => this.statuses,
+      () => this.mode,
     );
-    this.coverage = new CoverageGutter(() => this.client);
+    this.coverage = new CoverageGutter(() => this.client, () => this.mode);
     this.dependencyPatches = new DependencyPatchReview(context.extensionUri);
     const c = context.subscriptions;
     c.push(this.log, this.statusItem, this.coverage, this.panel, this.dependencyPatches);
     c.push(vscode.window.registerWebviewViewProvider(FindingsPanel.viewType, this.panel, { webviewOptions: { retainContextWhenHidden: true } }));
 
     const cmd = (id: string, fn: (...args: any[]) => unknown) => c.push(vscode.commands.registerCommand(id, fn));
+    cmd("hibou.connect", () => this.connect());
+    cmd("hibou.scanLocally", () => this.scanLocally());
+    cmd("hibou.setFouinePath", () => this.setFouinePath());
+    cmd("hibou.showLogs", () => this.log.show(true));
     cmd("hibou.signIn", () => this.signIn());
     cmd("hibou.signOut", () => this.signOut());
     cmd("hibou.setServer", () => this.setServer());
@@ -81,8 +101,11 @@ class Extension {
     cmd("hibou.prepareDependencyFixes", async () => {
       if (!this.supports("hibou/remediationPrepare") || !this.supports("hibou/remediationGenerate") || !this.supports("hibou/remediationRevise") || !this.client) return;
       try {
-        await this.dependencyPatches.generate(this.client,this.statuses.map((s)=>s.root),
-          this.serverRequests.has("hibou/remediationManagedGenerate") && this.serverRequests.has("hibou/remediationManagedPublish"));
+        await this.dependencyPatches.generate(this.client, this.statuses.map((s) => s.root), {
+          managedPublication:
+            this.serverRequests.has("hibou/remediationManagedGenerate") && this.serverRequests.has("hibou/remediationManagedPublish"),
+          managedCancel: this.serverRequests.has("hibou/remediationCancel"),
+        });
       } catch (err) {
         void vscode.window.showErrorMessage(`hibou: ${errorText(err)}`);
       }
@@ -93,7 +116,22 @@ class Extension {
     c.push(vscode.window.onDidChangeActiveTextEditor(() => this.renderStatus()));
     c.push(
       vscode.workspace.onDidChangeConfiguration((e) => {
-        if (["hibou.server", "hibou.path", "hibou.org", "hibou.repo", "hibou.pollSeconds", "hibou.showSuppressed", "hibou.secretCheck.enabled"].some((k) => e.affectsConfiguration(k))) {
+        if (
+          [
+            "hibou.mode",
+            "hibou.server",
+            "hibou.path",
+            "hibou.fouine.path",
+            "hibou.fouine.autoDownload",
+            "hibou.localAnalysis.enabled",
+            "hibou.includeWorktrees",
+            "hibou.org",
+            "hibou.repo",
+            "hibou.pollSeconds",
+            "hibou.showSuppressed",
+            "hibou.secretCheck.enabled",
+          ].some((k) => e.affectsConfiguration(k))
+        ) {
           void this.restart();
         } else if (e.affectsConfiguration("hibou.coverage.enabled")) {
           this.coverage.refreshAll();
@@ -102,14 +140,122 @@ class Extension {
     );
   }
 
+  private async effectiveMode(): Promise<{ mode: ExtensionMode; server?: string }> {
+    const rawMode = vscode.workspace.getConfiguration("hibou").inspect<string>("mode")?.globalValue?.trim();
+    const server = await resolveServer();
+    if (rawMode === "local") return { mode: "local", server };
+    if (rawMode === "connected") return { mode: "connected", server };
+    // Migrate existing installations that already configured a server URL.
+    if (server) return { mode: "connected", server };
+    return { mode: "unset", server: undefined };
+  }
+
   async start(): Promise<void> {
-    this.server = await resolveServer();
+    const resolved = await this.effectiveMode();
+    this.mode = resolved.mode;
+    this.server = resolved.server;
+    this.serverRequests.clear();
+
+    if (this.mode === "unset") {
+      this.setStatuses([{ root: "", mode: "unset", state: "unset", message: "Connect to a Hibou server or scan locally with Fouine." }]);
+      return;
+    }
+
+    if (this.mode === "local") {
+      await this.startLocal();
+      return;
+    }
+
+    await this.startConnected();
+  }
+
+  private async startLocal(): Promise<void> {
+    const wsRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? "";
+    let binary: string;
+    try {
+      binary = await resolveFouineBinary(this.context, this.log);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.log.appendLine(`Local mode setup needed: ${msg}`);
+      this.setStatuses([{
+        root: wsRoot,
+        mode: "local",
+        state: err instanceof FouineSetupNeededError ? "setupNeeded" : "error",
+        message: msg,
+      }]);
+      return;
+    }
+
+    if (!wsRoot) {
+      this.setStatuses([{
+        root: "",
+        mode: "local",
+        state: "noWorkspace",
+        message: "Open a folder or repository to run local Fouine analysis.",
+      }]);
+      return;
+    }
+
+    const serverOptions: ServerOptions = { command: binary, args: ["lsp", "--stdio"], options: { env: process.env } };
+    const clientOptions: LanguageClientOptions = {
+      documentSelector: [{ scheme: "file" }],
+      outputChannel: this.log,
+      initializationOptions: {
+        mode: "local",
+        clientId: "hibou-vscode",
+      },
+    };
+    const client = new LanguageClient("hibou-fouine", "hibou (Fouine)", serverOptions, clientOptions);
+    this.client = client;
+    client.onDidChangeState((e) => {
+      if (e.newState === State.Stopped && this.client === client) {
+        this.setStatuses([{
+          root: wsRoot,
+          mode: "local",
+          state: "error",
+          message: "The Fouine language server stopped. Run “hibou: Restart Language Server”.",
+        }]);
+      }
+    });
+    try {
+      await client.start();
+    } catch (err) {
+      const msg = errorText(err);
+      this.log.appendLine(`Fouine language server failed to start: ${msg}`);
+      this.client = undefined;
+      await client.dispose().catch(() => undefined);
+      this.setStatuses([{ root: wsRoot, mode: "local", state: "error", message: `Fouine failed to start: ${msg}` }]);
+      return;
+    }
+
+    const advertised = (client.initializeResult?.capabilities as { experimental?: { fouine?: { protocol?: number; requests?: string[] } } } | undefined)?.experimental?.fouine;
+    if (!advertised || typeof advertised.protocol !== "number") {
+      this.setStatuses([{ root: wsRoot, mode: "local", state: "error", message: `${binary} is not a compatible Fouine language server. Upgrade fouine, or fix hibou.fouine.path.` }]);
+      await this.stop();
+      return;
+    }
+    this.serverRequests = new Set(advertised.requests ?? []);
+    if (advertised.protocol > supportedProtocol) {
+      void vscode.window.showWarningMessage(`hibou: your Fouine binary speaks a newer IDE protocol (${advertised.protocol}) than this extension (${supportedProtocol}). Update the hibou extension.`);
+    }
+    client.onNotification("fouine/statusChanged", (lst: LocalLspStatus) => {
+      this.setStatuses([mapLocalStatus(lst, wsRoot)]);
+    });
+    try {
+      const lst = await client.sendRequest<LocalLspStatus>("fouine/status");
+      this.setStatuses([mapLocalStatus(lst, wsRoot)]);
+    } catch (err) {
+      this.setStatuses([{ root: wsRoot, mode: "local", state: "error", message: errorText(err) }]);
+    }
+  }
+
+  private async startConnected(): Promise<void> {
     if (!this.server) {
-      this.setStatuses([{ root: "", state: "unconfigured", message: "Set the hibou server URL." }]);
+      this.setStatuses([{ root: "", mode: "connected", state: "unconfigured", message: "Set your Hibou server URL or switch to Local Mode." }]);
       return;
     }
     if (isInsecureRemote(this.server)) {
-      this.setStatuses([{ root: "", state: "error", message: `Refusing plain http to ${this.server}: use https.` }]);
+      this.setStatuses([{ root: "", mode: "connected", state: "error", message: `Refusing plain http to ${this.server}: use https.` }]);
       return;
     }
 
@@ -119,7 +265,7 @@ class Extension {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       this.log.appendLine(`Cannot start the language server: ${msg}`);
-      this.setStatuses([{ root: "", state: "error", message: msg }]);
+      this.setStatuses([{ root: "", mode: "connected", state: "error", message: msg }]);
       return;
     }
 
@@ -128,7 +274,7 @@ class Extension {
     if (spawnSync(binary, ["lsp", "--help"], { stdio: "ignore", timeout: 10_000 }).status !== 0) {
       const msg = `${binary} has no 'lsp' command: the hibou server (${this.server}) runs a release older than the IDE support. Upgrade hibou, or set hibou.path to a newer hibou binary.`;
       this.log.error(msg);
-      this.setStatuses([{ root: "", state: "error", message: msg }]);
+      this.setStatuses([{ root: "", mode: "connected", state: "error", message: msg }]);
       return;
     }
 
@@ -137,6 +283,7 @@ class Extension {
     if (token) env.HIBOU_TOKEN = token; // environment, never argv (ADR-042 §3)
 
     const cfg = vscode.workspace.getConfiguration("hibou");
+    const fouinePath = cfg.inspect<string>("fouine.path")?.globalValue?.trim() ?? "";
     const serverOptions: ServerOptions = { command: binary, args: ["lsp"], options: { env } };
     const clientOptions: LanguageClientOptions = {
       documentSelector: [{ scheme: "file" }],
@@ -151,28 +298,33 @@ class Extension {
         showSuppressed: cfg.get<boolean>("showSuppressed") ?? false,
         // Consent to send staged diffs is read from user settings only.
         secretCheck: cfg.inspect<boolean>("secretCheck.enabled")?.globalValue === true,
+        localAnalysis: cfg.get<boolean>("localAnalysis.enabled") ?? true,
+        fouinePath,
+        includeWorktrees: cfg.get<boolean>("includeWorktrees") ?? false,
       },
     };
     const client = new LanguageClient("hibou", "hibou", serverOptions, clientOptions);
     this.client = client;
     client.onDidChangeState((e) => {
       if (e.newState === State.Stopped && this.client === client) {
-        this.setStatuses([{ root: "", state: "error", message: "The hibou language server stopped. Run “hibou: Restart Language Server”." }]);
+        this.setStatuses([{ root: "", mode: "connected", state: "error", message: "The hibou language server stopped. Run “hibou: Restart Language Server”." }]);
       }
     });
     try {
       await client.start();
     } catch (err) {
-      this.log.appendLine(`Language server failed to start: ${String(err)}`);
+      const msg = errorText(err);
+      this.log.appendLine(`Language server failed to start: ${msg}`);
       // Dispose, not just stop: a failed client keeps its registered
       // commands, and the next start would collide with them.
       this.client = undefined;
       await client.dispose().catch(() => undefined);
+      this.setStatuses([{ root: "", mode: "connected", state: "error", message: `Language server failed to start: ${msg}` }]);
       return;
     }
     const advertised = (client.initializeResult?.capabilities as { experimental?: { hibou?: { protocol?: number; requests?: string[] } } } | undefined)?.experimental?.hibou;
     if (!advertised || typeof advertised.protocol !== "number") {
-      this.setStatuses([{ root: "", state: "error", message: `${binary} is not a compatible hibou language server. Upgrade your hibou server, or fix hibou.path.` }]);
+      this.setStatuses([{ root: "", mode: "connected", state: "error", message: `${binary} is not a compatible hibou language server. Upgrade your hibou server, or fix hibou.path.` }]);
       await this.stop();
       return;
     }
@@ -181,19 +333,29 @@ class Extension {
       void vscode.window.showWarningMessage(`hibou: your server speaks a newer IDE protocol (${advertised.protocol}) than this extension (${supportedProtocol}). Update the hibou extension.`);
     }
     client.onNotification("hibou/statusChanged", (st: Status) => {
-      this.statuses = [...this.statuses.filter((s) => s.root !== st.root && s.root !== ""), st];
+      const tagged: Status = { ...st, mode: "connected" };
+      const next = sortStatuses([...this.statuses.filter((s) => s.root !== st.root && s.root !== ""), tagged]);
+      this.statuses = next;
       this.renderStatus();
       this.panel.refresh();
       this.coverage.refreshAll();
     });
-    this.setStatuses(await client.sendRequest<Status[]>("hibou/status"));
+    const list = (await client.sendRequest<Status[]>("hibou/status")).map((s) => ({ ...s, mode: "connected" as const }));
+    if (list.length === 0) {
+      this.setStatuses([{ root: "", mode: "connected", state: "noWorkspace", message: "Open a Git repository folder to inspect Hibou findings." }]);
+    } else {
+      this.setStatuses(sortStatuses(list));
+    }
     void this.registerYamlSchema();
     void this.shareGitRepositories(client);
   }
 
   async stop(): Promise<void> {
+    for (const sub of this.gitSubs) sub.dispose();
+    this.gitSubs = [];
     const client = this.client;
     this.client = undefined;
+    this.serverRequests.clear();
     if (!client) return;
     try {
       // dispose() also unregisters the commands the client registered, so it
@@ -236,16 +398,56 @@ class Extension {
     this.statusItem.tooltip = view.tooltip;
     this.statusItem.backgroundColor = view.warning ? new vscode.ThemeColor("statusBarItem.warningBackground") : undefined;
     this.statusItem.show();
-    void vscode.commands.executeCommand("setContext", "hibou.state", st?.state ?? "unconfigured");
+    void vscode.commands.executeCommand("setContext", "hibou.mode", this.mode);
+    void vscode.commands.executeCommand("setContext", "hibou.state", st?.state ?? "unset");
+  }
+
+  private async connect(): Promise<void> {
+    if (!(await this.setServer())) return;
+    const cfg = vscode.workspace.getConfiguration("hibou");
+    await cfg.update("mode", "connected", vscode.ConfigurationTarget.Global);
+    // Let any onDidChangeConfiguration restart enqueue, then wait until ready.
+    await new Promise((r) => setTimeout(r, 20));
+    await this.ready;
+    if (!this.client) await this.restart();
+    const st = this.current();
+    if (st?.state === "signedOut") {
+      await this.signIn();
+    }
+  }
+
+  private async scanLocally(): Promise<void> {
+    await vscode.workspace.getConfiguration("hibou").update("mode", "local", vscode.ConfigurationTarget.Global);
+    await new Promise((r) => setTimeout(r, 20));
+    await this.ready;
+    if (this.mode !== "local") await this.restart();
+  }
+
+  private async setFouinePath(): Promise<void> {
+    const current = vscode.workspace.getConfiguration("hibou").inspect<string>("fouine.path")?.globalValue ?? "";
+    const value = await vscode.window.showInputBox({
+      title: "Fouine binary path",
+      value: current,
+      placeHolder: "/usr/local/bin/fouine (leave empty for PATH / cache / release)",
+      ignoreFocusOut: true,
+    });
+    if (value === undefined) return;
+    await vscode.workspace.getConfiguration("hibou").update("fouine.path", value.trim(), vscode.ConfigurationTarget.Global);
   }
 
   private async signIn(): Promise<void> {
-    if (!this.server) {
-      await this.setServer();
-      if (!this.server) return;
+    if (!this.server || this.mode !== "connected") {
+      const ok = await this.setServer();
+      if (!ok) return;
+      await vscode.workspace.getConfiguration("hibou").update("mode", "connected", vscode.ConfigurationTarget.Global);
+      await new Promise((r) => setTimeout(r, 20));
+      await this.ready;
+    }
+    if (!this.client && this.server) {
+      await this.restart();
     }
     const client = this.client;
-    if (!client) {
+    if (!client || !this.server) {
       void vscode.window.showErrorMessage("hibou: the language server is not running. Check the hibou output.");
       return;
     }
@@ -307,7 +509,7 @@ class Extension {
   }
 
   private async signOut(): Promise<void> {
-    if (this.client) {
+    if (this.client && this.mode === "connected") {
       try {
         await this.client.sendRequest("hibou/logout");
       } catch (err) {
@@ -318,7 +520,7 @@ class Extension {
     void vscode.window.showInformationMessage("hibou: signed out. A token borrowed from `hibou login` stays valid for the CLI.");
   }
 
-  private async setServer(): Promise<void> {
+  private async setServer(): Promise<boolean> {
     const value = await vscode.window.showInputBox({
       title: "hibou server URL",
       value: this.server ?? "",
@@ -332,20 +534,36 @@ class Extension {
       },
     });
     const server = value ? normalizeServer(value) : undefined;
-    if (!server) return;
+    if (!server) return false;
     try {
       const resp = await fetch(`${server}/api/v1/version`, { signal: AbortSignal.timeout(10_000) });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     } catch (err) {
       const go = await vscode.window.showWarningMessage(`${server} does not answer like a hibou server (${errorText(err)}). Use it anyway?`, "Use Anyway");
-      if (go !== "Use Anyway") return;
+      if (go !== "Use Anyway") return false;
     }
-    await vscode.workspace.getConfiguration("hibou").update("server", server, vscode.ConfigurationTarget.Global);
+    const cfg = vscode.workspace.getConfiguration("hibou");
+    await cfg.update("server", server, vscode.ConfigurationTarget.Global);
+    if (cfg.inspect<string>("mode")?.globalValue === "local") {
+      await cfg.update("mode", "connected", vscode.ConfigurationTarget.Global);
+    }
+    return true;
   }
 
   private async refresh(): Promise<void> {
     if (!this.client) return this.restart();
-    this.setStatuses(await this.client.sendRequest<Status[]>("hibou/refresh"));
+    if (this.mode === "local") {
+      const wsRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? "";
+      if (this.serverRequests.has("fouine/rescan")) {
+        const lst = await this.client.sendRequest<LocalLspStatus>("fouine/rescan");
+        this.setStatuses([mapLocalStatus(lst, wsRoot)]);
+      } else {
+        await this.restart();
+      }
+      return;
+    }
+    const list = (await this.client.sendRequest<Status[]>("hibou/refresh")).map((s) => ({ ...s, mode: "connected" as const }));
+    this.setStatuses(list.length ? sortStatuses(list) : [{ root: "", mode: "connected", state: "noWorkspace", message: "Open a Git repository folder to inspect Hibou findings." }]);
   }
 
   private openRepo(): void {
@@ -360,19 +578,55 @@ class Extension {
 
   private async showMenu(): Promise<void> {
     const st = this.current();
-    const items: (vscode.QuickPickItem & { run: () => unknown })[] = [];
-    if (st?.message) items.push({ label: "$(info) " + st.message, run: () => undefined });
-    if (st?.state === "signedOut" || st?.state === "unconfigured") items.push({ label: "$(sign-in) Sign in", run: () => this.signIn() });
-    if (st?.gate?.url) items.push({ label: `$(git-pull-request) Gate for PR #${st.gate.pr}: ${st.gate.state}`, run: () => vscode.env.openExternal(vscode.Uri.parse(st.gate!.url!)) });
-    if (st?.webUrl) items.push({ label: "$(link-external) Open repository in hibou", run: () => this.openRepo() });
+    const cfg = vscode.workspace.getConfiguration("hibou");
+    const covOn = cfg.get<boolean>("coverage.enabled") === true;
+    const hasToken = this.server ? !!(await this.context.secrets.get(secretKey(this.server))) : false;
+
+    const items: (vscode.QuickPickItem & { run?: () => unknown })[] = [];
+    if (st?.message) {
+      items.push({ label: st.message, kind: vscode.QuickPickItemKind.Separator });
+    }
+    if (this.mode === "unset") {
+      items.push(
+        { label: "$(plug) Connect to Hibou", description: "Server findings, dependencies & PR gates", run: () => this.connect() },
+        { label: "$(shield) Scan Locally", description: "Offline SAST & IaC via Fouine", run: () => this.scanLocally() },
+      );
+    } else if (this.mode === "local") {
+      items.push(
+        { label: "$(refresh) Rescan workspace", run: () => this.refresh() },
+        { label: "$(plug) Connect to Hibou", description: "Sync dependencies, secrets & PR gates", run: () => this.connect() },
+        { label: "$(file-binary) Set Fouine binary path", run: () => this.setFouinePath() },
+      );
+    } else {
+      if (st?.state === "signedOut" || st?.state === "unconfigured") {
+        items.push({ label: "$(sign-in) Sign in", run: () => this.signIn() });
+      }
+      if (st?.gate?.url) {
+        items.push({ label: `$(git-pull-request) Gate for PR #${st.gate.pr}: ${st.gate.state}`, run: () => vscode.env.openExternal(vscode.Uri.parse(st.gate!.url!)) });
+      }
+      if (st?.webUrl) {
+        items.push({ label: "$(link-external) Open repository in hibou", run: () => this.openRepo() });
+      }
+      if (this.serverRequests.has("hibou/remediationPrepare") && this.serverRequests.has("hibou/remediationGenerate") && this.serverRequests.has("hibou/remediationRevise")) {
+        items.push({ label: "$(wrench) Prepare batch dependency fixes", run: () => vscode.commands.executeCommand("hibou.prepareDependencyFixes") });
+      }
+      items.push(
+        { label: "$(refresh) Refresh findings", run: () => this.refresh() },
+        { label: `$(graph-line) Coverage gutter: ${covOn ? "On" : "Off"}`, description: "Click to toggle", run: () => this.toggleCoverage() },
+        { label: "$(server) Set server URL", description: this.server, run: () => this.setServer() },
+        { label: "$(shield) Switch to Local Mode", description: "Offline Fouine analysis only", run: () => this.scanLocally() },
+      );
+      if (st?.user || hasToken) {
+        items.push({ label: "$(sign-out) Sign out", description: st?.user, run: () => this.signOut() });
+      }
+    }
+
     items.push(
-      { label: "$(refresh) Refresh findings", run: () => this.refresh() },
-      { label: "$(graph-line) Toggle coverage gutter", run: () => this.toggleCoverage() },
-      { label: "$(server) Set server URL", description: this.server, run: () => this.setServer() },
+      { label: "$(debug-restart) Restart language server", run: () => this.restart() },
+      { label: "$(output) Show output logs", run: () => this.log.show(true) },
     );
-    if (st?.user) items.push({ label: "$(sign-out) Sign out", description: st.user, run: () => this.signOut() });
     const pick = await vscode.window.showQuickPick(items, { title: "hibou" });
-    await pick?.run();
+    await pick?.run?.();
   }
 
   private async suppress(arg: { uri: string; fingerprint: string; line: number }): Promise<void> {
@@ -448,10 +702,17 @@ class Extension {
     }
   }
 
-  /** ADR-042 phase 3: sends the staged diff to the server's secret check,
-   * which scans it and stores nothing. Off until the user agrees. */
-  /** False, with a message, when the running server predates request. */
+  /** Reports whether the running server advertises `request`, distinguishing
+   * unconfigured/stopped/local states from genuinely older Hibou servers. */
   private supports(request: string): boolean {
+    if (this.mode === "unset") {
+      void vscode.window.showInformationMessage("hibou: Connect to Hibou or choose Scan Locally first.");
+      return false;
+    }
+    if (!this.client || this.client.state !== State.Running) {
+      void vscode.window.showWarningMessage("hibou: the language server is not running yet. Try again or check hibou logs.");
+      return false;
+    }
     if (this.serverRequests.has(request)) return true;
     void vscode.window.showWarningMessage("hibou: your hibou server is too old for this feature. Upgrade hibou to use it.");
     return false;
@@ -469,7 +730,7 @@ class Extension {
       );
       if (pick !== enable) return;
       await cfg.update("secretCheck.enabled", true, vscode.ConfigurationTarget.Global);
-      await new Promise((r) => setTimeout(r, 0)); // let the configuration listener restart the server
+      await new Promise((r) => setTimeout(r, 0));
       await this.ready;
     }
     const client = this.client;
@@ -477,7 +738,7 @@ class Extension {
     type Finding = { tool: string; ruleId: string; severity: string; path: string; uri?: string; line: number; secretType: string; verified: boolean };
     try {
       const res = await vscode.window.withProgress({ location: vscode.ProgressLocation.SourceControl, title: "hibou: checking staged changes for secrets" }, () =>
-        client.sendRequest<{ block: boolean; findings: Finding[]; message: string }>("hibou/secretCheck", {}),
+        client.sendRequest<{ block: boolean; findings: Finding[]; message: string }>("hibou/secretCheck", { root: this.current()?.root ?? "" }),
       );
       if (res.findings.length === 0) {
         void vscode.window.showInformationMessage(`hibou: ${res.message}`);
@@ -503,9 +764,8 @@ class Extension {
     }
   }
 
-  /** Tells the language server about the repositories VS Code's git knows
-   * (the Source Control list, following git.repositoryScanMaxDepth and
-   * friends), now and as they open, so hibou tracks the same ones. */
+  /** Tells the language server about the repositories VS Code's git knows,
+   * filtering out ephemeral agent/worktree directories unless opted in. */
   private async shareGitRepositories(client: LanguageClient): Promise<void> {
     interface GitRepo {
       rootUri: vscode.Uri;
@@ -526,9 +786,14 @@ class Extension {
     }
     const send = () => {
       if (this.client !== client || client.state !== State.Running) return;
-      void client.sendNotification("hibou/repositories", { roots: git.repositories.map((r) => r.rootUri.toString()) });
+      const includeWorktrees = vscode.workspace.getConfiguration("hibou").get<boolean>("includeWorktrees") === true;
+      const topFolders = new Set((vscode.workspace.workspaceFolders ?? []).map((f) => f.uri.fsPath));
+      const roots = git.repositories
+        .filter((r) => includeWorktrees || topFolders.has(r.rootUri.fsPath) || !isEphemeralWorktreePath(r.rootUri.fsPath))
+        .map((r) => r.rootUri.toString());
+      void client.sendNotification("hibou/repositories", { roots });
     };
-    this.context.subscriptions.push(git.onDidOpenRepository(send), git.onDidChangeState(send));
+    this.gitSubs.push(git.onDidOpenRepository(send), git.onDidChangeState(send));
     send();
   }
 
@@ -558,6 +823,28 @@ class Extension {
       this.log.appendLine(`YAML schema registration skipped: ${errorText(err)}`);
     }
   }
+}
+
+function mapLocalStatus(lst: LocalLspStatus, fallbackRoot: string): Status {
+  const local: LocalEngineStatus = {
+    state: lst.state,
+    engine: "fouine",
+    version: lst.engineVersion,
+    ruleCount: lst.ruleCount,
+    indexedFiles: lst.indexedFiles,
+    lastScanMs: lst.lastScanMs,
+    message: lst.message,
+    counts: lst.counts,
+  };
+  return {
+    root: lst.root || fallbackRoot,
+    mode: "local",
+    state: lst.state === "error" ? "error" : "ready",
+    message: lst.message,
+    counts: lst.counts,
+    isPrimary: true,
+    local,
+  };
 }
 
 function secretKey(server: string): string {
@@ -618,7 +905,10 @@ class CoverageGutter implements vscode.Disposable {
   private readonly subs: vscode.Disposable[] = [];
   private timer: NodeJS.Timeout | undefined;
 
-  constructor(private readonly client: () => LanguageClient | undefined) {
+  constructor(
+    private readonly client: () => LanguageClient | undefined,
+    private readonly mode: () => ExtensionMode,
+  ) {
     this.subs.push(
       vscode.window.onDidChangeVisibleTextEditors(() => this.refreshAll()),
       vscode.workspace.onDidChangeTextDocument((e) => {
@@ -637,7 +927,7 @@ class CoverageGutter implements vscode.Disposable {
   private async render(editor: vscode.TextEditor): Promise<void> {
     const enabled = vscode.workspace.getConfiguration("hibou").get<boolean>("coverage.enabled");
     const client = this.client();
-    if (!enabled || !client || client.state !== State.Running || editor.document.uri.scheme !== "file") {
+    if (!enabled || this.mode() !== "connected" || !client || client.state !== State.Running || editor.document.uri.scheme !== "file") {
       this.clear(editor);
       return;
     }

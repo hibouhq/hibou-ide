@@ -1,4 +1,4 @@
-// Pure helpers for fetching the language-server binary from the hibou server.
+// Pure helpers for fetching language-server binaries (`hibou` & `fouine`).
 // No vscode import, so they can be unit-tested with node --test.
 
 import { createHash } from "node:crypto";
@@ -13,6 +13,75 @@ export function platformKey(platform: string, arch: string): string | undefined 
 
 export function binaryName(platform: string): string {
   return platform === "win32" ? "hibou.exe" : "hibou";
+}
+
+export function fouineBinaryName(platform: string): string {
+  return platform === "win32" ? "fouine.exe" : "fouine";
+}
+
+export interface FouineAssetSpec {
+  targetTriple: string;
+  archiveName: string;
+  binaryName: string;
+  archiveType: "tar.gz" | "zip";
+}
+
+/** GitHub release asset spec for `hibouhq/fouine` releases. */
+export function fouineReleaseAsset(platform: string, arch: string): FouineAssetSpec | undefined {
+  const key = platformKey(platform, arch);
+  switch (key) {
+    case "linux/amd64":
+      return {
+        targetTriple: "x86_64-unknown-linux-musl",
+        archiveName: "fouine-x86_64-unknown-linux-musl.tar.gz",
+        binaryName: "fouine",
+        archiveType: "tar.gz",
+      };
+    case "linux/arm64":
+      return {
+        targetTriple: "aarch64-unknown-linux-musl",
+        archiveName: "fouine-aarch64-unknown-linux-musl.tar.gz",
+        binaryName: "fouine",
+        archiveType: "tar.gz",
+      };
+    case "darwin/amd64":
+      return {
+        targetTriple: "x86_64-apple-darwin",
+        archiveName: "fouine-x86_64-apple-darwin.tar.gz",
+        binaryName: "fouine",
+        archiveType: "tar.gz",
+      };
+    case "darwin/arm64":
+      return {
+        targetTriple: "aarch64-apple-darwin",
+        archiveName: "fouine-aarch64-apple-darwin.tar.gz",
+        binaryName: "fouine",
+        archiveType: "tar.gz",
+      };
+    case "windows/amd64":
+      return {
+        targetTriple: "x86_64-pc-windows-msvc",
+        archiveName: "fouine-x86_64-pc-windows-msvc.zip",
+        binaryName: "fouine.exe",
+        archiveType: "zip",
+      };
+    default:
+      return undefined;
+  }
+}
+
+/** Extracts the lowercase SHA-256 hex digest for `filename` from a standard SHA256SUMS file. */
+export function parseSha256Sums(text: string, filename: string): string | undefined {
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const m = /^([a-fA-F0-9]{64})\s+\*?(.+)$/.exec(line);
+    if (!m) continue;
+    const entry = m[2].trim().replace(/^\.\//, "");
+    const base = entry.split(/[\\/]/).pop();
+    if (entry === filename || base === filename) return m[1].toLowerCase();
+  }
+  return undefined;
 }
 
 export function sha256Hex(data: Uint8Array): string {
