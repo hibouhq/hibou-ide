@@ -114,9 +114,11 @@ export class FindingsPanel implements vscode.WebviewViewProvider, vscode.Disposa
   private canWriteOrg = false;
   private presetsError = "";
   private loading = false;
+  private reloadQueued = false;
   /** Root the current findings were fetched for. */
   private loadedRoot = "";
   private timer: NodeJS.Timeout | undefined;
+  private timerDueAt = 0;
   private readonly subs: vscode.Disposable[] = [];
 
   constructor(
@@ -147,10 +149,17 @@ export class FindingsPanel implements vscode.WebviewViewProvider, vscode.Disposa
     view.onDidChangeVisibility(() => view.visible && this.refresh(0), undefined, this.subs);
   }
 
-  /** Re-fetches findings (and presets) after delay ms; coalesces calls. */
+  /** Re-fetches findings (and presets) after delay ms; preserves an earlier pending refresh. */
   refresh(delay = 300): void {
+    const due = Date.now() + delay;
+    if (this.timer && this.timerDueAt <= due) return;
     clearTimeout(this.timer);
-    this.timer = setTimeout(() => void this.load(), delay);
+    this.timerDueAt = due;
+    this.timer = setTimeout(() => {
+      this.timer = undefined;
+      this.timerDueAt = 0;
+      void this.load();
+    }, delay);
   }
 
   private localPresets(): PresetItem[] {
@@ -231,15 +240,45 @@ export class FindingsPanel implements vscode.WebviewViewProvider, vscode.Disposa
       return;
     }
 
+    if (this.loading) {
+      this.reloadQueued = true;
+      return;
+    }
     this.loading = true;
     this.post();
 
-    if (mode === "local") {
+    try {
+      if (mode === "local") {
+        try {
+          const all = await client.sendRequest<{ findings: PanelFinding[] }>("fouine/findings", {});
+          this.all = sanitizeFindings(all.findings ?? []);
+          if (this.state.query) {
+            const res = await client.sendRequest<{ findings: PanelFinding[]; error?: string }>("fouine/findings", { query: this.state.query });
+            this.findings = sanitizeFindings(res.findings ?? []);
+            this.error = res.error ?? "";
+          } else {
+            this.findings = this.all;
+            this.error = "";
+          }
+        } catch (err) {
+          this.findings = [];
+          this.error = err instanceof Error ? err.message : String(err);
+        }
+        this.serverPresets = [];
+        this.canWriteUser = false;
+        this.canWriteOrg = false;
+        this.presetsError = "";
+        return;
+      }
+
+      // "*": every repository (the language server's list is unscoped).
+      const root = this.state.root === "*" ? "" : (this.current()?.root ?? "");
+      this.loadedRoot = this.state.root === "*" ? "*" : root;
       try {
-        const all = await client.sendRequest<{ findings: PanelFinding[] }>("fouine/findings", {});
+        const all = await client.sendRequest<{ findings: PanelFinding[] }>("hibou/findings", { root });
         this.all = sanitizeFindings(all.findings ?? []);
         if (this.state.query) {
-          const res = await client.sendRequest<{ findings: PanelFinding[]; error?: string }>("fouine/findings", { query: this.state.query });
+          const res = await client.sendRequest<{ findings: PanelFinding[]; error?: string }>("hibou/findings", { root, query: this.state.query });
           this.findings = sanitizeFindings(res.findings ?? []);
           this.error = res.error ?? "";
         } else {
@@ -250,59 +289,38 @@ export class FindingsPanel implements vscode.WebviewViewProvider, vscode.Disposa
         this.findings = [];
         this.error = err instanceof Error ? err.message : String(err);
       }
-      this.serverPresets = [];
-      this.canWriteUser = false;
-      this.canWriteOrg = false;
-      this.presetsError = "";
+      if (this.supports("hibou/presets")) {
+        try {
+          const res = await client.sendRequest<{
+            presets: { id: string; name: string; query: string; scope?: "user" | "org"; editable?: boolean }[];
+            canWriteUser?: boolean;
+            canWriteOrg?: boolean;
+            error?: string;
+          }>("hibou/presets", root ? { root } : undefined);
+          this.serverPresets = (res.presets ?? []).map((p) => ({
+            id: p.id,
+            name: p.name,
+            query: p.query,
+            scope: p.scope ?? "user",
+            editable: p.editable ?? (p.scope ?? "user") === "user",
+          }));
+          this.canWriteUser = res.canWriteUser ?? this.supports("hibou/presetSave");
+          this.canWriteOrg = res.canWriteOrg ?? false;
+          this.presetsError = res.error ?? "";
+        } catch {
+          this.serverPresets = [];
+          this.canWriteUser = false;
+          this.canWriteOrg = false;
+        }
+      }
+    } finally {
       this.loading = false;
       this.post();
-      return;
-    }
-
-    // "*": every repository (the language server's list is unscoped).
-    const root = this.state.root === "*" ? "" : (this.current()?.root ?? "");
-    this.loadedRoot = this.state.root === "*" ? "*" : root;
-    try {
-      const all = await client.sendRequest<{ findings: PanelFinding[] }>("hibou/findings", { root });
-      this.all = sanitizeFindings(all.findings ?? []);
-      if (this.state.query) {
-        const res = await client.sendRequest<{ findings: PanelFinding[]; error?: string }>("hibou/findings", { root, query: this.state.query });
-        this.findings = sanitizeFindings(res.findings ?? []);
-        this.error = res.error ?? "";
-      } else {
-        this.findings = this.all;
-        this.error = "";
-      }
-    } catch (err) {
-      this.findings = [];
-      this.error = err instanceof Error ? err.message : String(err);
-    }
-    if (this.supports("hibou/presets")) {
-      try {
-        const res = await client.sendRequest<{
-          presets: { id: string; name: string; query: string; scope?: "user" | "org"; editable?: boolean }[];
-          canWriteUser?: boolean;
-          canWriteOrg?: boolean;
-          error?: string;
-        }>("hibou/presets", root ? { root } : undefined);
-        this.serverPresets = (res.presets ?? []).map((p) => ({
-          id: p.id,
-          name: p.name,
-          query: p.query,
-          scope: p.scope ?? "user",
-          editable: p.editable ?? (p.scope ?? "user") === "user",
-        }));
-        this.canWriteUser = res.canWriteUser ?? this.supports("hibou/presetSave");
-        this.canWriteOrg = res.canWriteOrg ?? false;
-        this.presetsError = res.error ?? "";
-      } catch {
-        this.serverPresets = [];
-        this.canWriteUser = false;
-        this.canWriteOrg = false;
+      if (this.reloadQueued) {
+        this.reloadQueued = false;
+        void this.load();
       }
     }
-    this.loading = false;
-    this.post();
   }
 
   private async onMessage(msg: FromWebview): Promise<void> {
@@ -473,6 +491,8 @@ export class FindingsPanel implements vscode.WebviewViewProvider, vscode.Disposa
 
   dispose(): void {
     clearTimeout(this.timer);
+    this.timer = undefined;
+    this.timerDueAt = 0;
     for (const s of this.subs) s.dispose();
   }
 }

@@ -57,6 +57,14 @@ interface HibouServerApi : LanguageServer {
     @JsonRequest("fouine/rescan") fun fouineRescan(): CompletableFuture<JsonObject>
 }
 
+/** Agent worktree directories excluded from local analysis unless `includeWorktrees` is on. */
+private val EPHEMERAL_WORKTREE_DIRS = listOf(
+    ".claude/worktrees",
+    ".worktrees",
+    ".kilo/worktrees",
+    ".cursor/worktrees",
+).map { "$it/**" }
+
 class HibouServerFactory : LanguageServerFactory {
     override fun createConnectionProvider(project: Project): StreamConnectionProvider = HibouConnectionProvider(project)
 
@@ -220,8 +228,6 @@ class HibouLanguageClient(project: Project) : LanguageClientImpl(project) {
 
 fun interface HibouStatusListener {
     fun statusChanged()
-
-    override fun dispose() {}
 
     companion object {
         val TOPIC = Topic.create("hibou status", HibouStatusListener::class.java)
@@ -461,13 +467,6 @@ class HibouProjectService(private val project: Project) : Disposable {
     override fun dispose() {}
 
     companion object {
-        private val EPHEMERAL_WORKTREE_DIRS = listOf(
-            ".claude/worktrees",
-            ".worktrees",
-            ".kilo/worktrees",
-            ".cursor/worktrees",
-        )
-
         private val LEGACY_CONNECTED_REQUESTS = setOf(
             "hibou/status",
             "hibou/findings",

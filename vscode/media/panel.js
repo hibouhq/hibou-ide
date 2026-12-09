@@ -305,7 +305,7 @@
         { class: "legend" },
         total
           ? SEVERITIES.filter((s) => c[s]).map((s) => el("span", { class: "legend-item" }, el("span", { class: `dot sev-${s}` }), `${c[s]} ${s}`))
-          : el("span", { class: "muted", text: "No open findings" }),
+          : el("span", { class: "muted", text: data.loading ? "Loading findings…" : "No open findings" }),
       ),
     );
   }
@@ -776,6 +776,14 @@
     const st = data.state;
     const list = visibleFindings();
     if (!list.length) {
+      if (data.loading) {
+        return el(
+          "section",
+          { class: "empty small" },
+          icon("loading", "big spin"),
+          el("div", { class: "muted", text: "Loading findings…" }),
+        );
+      }
       const hasFilter = !!(st.query || st.thisFile || st.hideUnconfirmed);
       return el(
         "section",

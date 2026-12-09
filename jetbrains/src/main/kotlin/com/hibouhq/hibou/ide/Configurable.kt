@@ -71,11 +71,9 @@ class HibouConfigurable(private val project: Project) : BoundConfigurable("hibou
                     }
             }
             row("hibou binary path:") {
-                textFieldWithBrowseDescriptor(
-                    "Select hibou Binary",
-                    null,
+                textFieldWithBrowseButton(
+                    FileChooserDescriptorFactory.createSingleFileNoJarsDescriptor().withTitle("Select hibou Binary"),
                     project,
-                    FileChooserDescriptorFactory.createSingleFileNoJarsDescriptor(),
                 ).columns(40)
                     .bindText({ app.binaryPath.orEmpty() }, { app.binaryPath = it.trim() })
                     .comment("Optional: local <code>hibou</code> binary override instead of downloading from the server.")
@@ -83,11 +81,9 @@ class HibouConfigurable(private val project: Project) : BoundConfigurable("hibou
         }
         group("Local Engine (Fouine)") {
             row("fouine binary path:") {
-                textFieldWithBrowseDescriptor(
-                    "Select fouine Binary",
-                    null,
+                textFieldWithBrowseButton(
+                    FileChooserDescriptorFactory.createSingleFileNoJarsDescriptor().withTitle("Select fouine Binary"),
                     project,
-                    FileChooserDescriptorFactory.createSingleFileNoJarsDescriptor(),
                 ).columns(40)
                     .bindText({ app.fouinePath.orEmpty() }, { app.fouinePath = it.trim() })
                     .comment("Optional override. Local Mode checks this path, PATH, local cache, then GitHub Releases (if enabled below).")
