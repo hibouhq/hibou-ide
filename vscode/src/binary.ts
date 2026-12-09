@@ -1,8 +1,11 @@
-import { spawnSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { promisify } from "node:util";
 import * as vscode from "vscode";
 import { binaryName, fouineBinaryName, fouineReleaseAsset, parseBinVersion, parseSha256Sums, platformKey, safeVersionDir, sha256Hex } from "./platform";
+
+const execFileAsync = promisify(execFile);
 
 const maxBinaryBytes = 200 * 1024 * 1024;
 const fouineReleasesApi = "https://api.github.com/repos/hibouhq/fouine/releases/latest";
@@ -20,7 +23,7 @@ export class FouineSetupNeededError extends Error {
  * falling back to the most recently verified cached binary when offline.
  */
 export async function resolveBinary(context: vscode.ExtensionContext, server: string | undefined, log: vscode.OutputChannel): Promise<string> {
-  const configured = userLevelSetting("path");
+  const configured = userLevelStringSetting("path");
   if (configured) return configured;
   if (!server) {
     throw new Error("Set the hibou server URL (or hibou.path) first.");
@@ -92,26 +95,26 @@ export async function resolveBinary(context: vscode.ExtensionContext, server: st
  *   4. SHA-256 verified GitHub Release ONLY when `hibou.fouine.autoDownload` is `true`
  */
 export async function resolveFouineBinary(context: vscode.ExtensionContext, log: vscode.OutputChannel): Promise<string> {
-  const configured = userLevelSetting("fouine.path");
+  const configured = userLevelStringSetting("fouine.path");
   if (configured) {
-    if (!verifyFouineLsp(configured)) {
+    if (!(await verifyFouineLsp(configured))) {
       throw new FouineSetupNeededError(`Configured hibou.fouine.path (${configured}) is missing or does not support 'lsp'.`);
     }
     return configured;
   }
 
   const fromPath = await findOnPath(fouineBinaryName(process.platform));
-  if (fromPath && verifyFouineLsp(fromPath)) {
+  if (fromPath && (await verifyFouineLsp(fromPath))) {
     return fromPath;
   }
 
   const fouineRoot = vscode.Uri.joinPath(context.globalStorageUri, "bin", "fouine").fsPath;
   const cached = await latestCachedBinary(fouineRoot, fouineBinaryName(process.platform));
-  if (cached && verifyFouineLsp(cached)) {
+  if (cached && (await verifyFouineLsp(cached))) {
     return cached;
   }
 
-  const autoDownload = vscode.workspace.getConfiguration("hibou").inspect<boolean>("fouine.autoDownload")?.globalValue !== false;
+  const autoDownload = userLevelSetting<boolean>("fouine.autoDownload") !== false;
   if (!autoDownload) {
     throw new FouineSetupNeededError("No fouine binary found on PATH or in cache, and hibou.fouine.autoDownload is disabled. Set hibou.fouine.path or Connect to Hibou.");
   }
@@ -172,15 +175,19 @@ async function downloadVerifiedFouineRelease(
       const archiveFile = path.join(extractDir, binAsset.name);
       await fs.writeFile(archiveFile, data);
       if (binAsset.name.endsWith(".tar.gz") || binAsset.name.endsWith(".tgz")) {
-        const res = spawnSync("tar", ["-xzf", archiveFile, "-C", extractDir], { stdio: "pipe", timeout: 30_000 });
-        if (res.status !== 0) {
-          throw new FouineSetupNeededError(`Failed to extract ${binAsset.name}: ${res.stderr?.toString("utf8") || "tar error"}`);
+        try {
+          await execFileAsync("tar", ["-xzf", archiveFile, "-C", extractDir], { timeout: 30_000 });
+        } catch (err) {
+          throw new FouineSetupNeededError(`Failed to extract ${binAsset.name}: ${err instanceof Error ? err.message : "tar error"}`);
         }
       } else if (binAsset.name.endsWith(".zip")) {
-        const res = process.platform === "win32"
-          ? spawnSync("powershell", ["-NoProfile", "-Command", `Expand-Archive -Path '${archiveFile}' -DestinationPath '${extractDir}' -Force`], { stdio: "pipe", timeout: 30_000 })
-          : spawnSync("unzip", ["-o", archiveFile, "-d", extractDir], { stdio: "pipe", timeout: 30_000 });
-        if (res.status !== 0) {
+        try {
+          if (process.platform === "win32") {
+            await execFileAsync("powershell", ["-NoProfile", "-Command", `Expand-Archive -Path '${archiveFile}' -DestinationPath '${extractDir}' -Force`], { timeout: 30_000 });
+          } else {
+            await execFileAsync("unzip", ["-o", archiveFile, "-d", extractDir], { timeout: 30_000 });
+          }
+        } catch {
           throw new FouineSetupNeededError(`Failed to extract ${binAsset.name}`);
         }
       }
@@ -202,8 +209,13 @@ async function downloadVerifiedFouineRelease(
   );
 }
 
-function verifyFouineLsp(binPath: string): boolean {
-  return spawnSync(binPath, ["lsp", "--help"], { stdio: "ignore", timeout: 10_000 }).status === 0;
+async function verifyFouineLsp(binPath: string): Promise<boolean> {
+  try {
+    await execFileAsync(binPath, ["lsp", "--help"], { timeout: 10_000 });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 async function findOnPath(exeName: string): Promise<string | undefined> {
@@ -256,10 +268,17 @@ async function latestCachedBinary(binRoot: string, exeName: string, excludeDirs 
   }
 }
 
-/** Machine-scoped user settings only, so workspaces cannot override executables. */
-function userLevelSetting(key: string): string | undefined {
-  const inspected = vscode.workspace.getConfiguration("hibou").inspect<string>(key);
-  const value = inspected?.globalValue?.trim();
+/** Machine/user-scoped setting only (including Remote Machine settings), never workspace folders. */
+export function userLevelSetting<T>(key: string): T | undefined {
+  const inspected = vscode.workspace.getConfiguration("hibou").inspect<T>(key) as
+    | { globalValue?: T; globalRemoteValue?: T }
+    | undefined;
+  return inspected?.globalRemoteValue !== undefined ? inspected.globalRemoteValue : inspected?.globalValue;
+}
+
+export function userLevelStringSetting(key: string): string | undefined {
+  const raw = userLevelSetting<string>(key);
+  const value = typeof raw === "string" ? raw.trim() : "";
   return value ? value : undefined;
 }
 

@@ -393,7 +393,7 @@
       );
     };
     if (data.mode === "local") {
-      return el("nav", { class: "tabs", role: "tablist" }, tab("all", "All", "list-flat"), tab("code", "SAST", "code"), tab("iac", "IaC", "server-environment"));
+      return el("nav", { class: "tabs", role: "tablist" }, tab("all", "All", "list-flat"), tab("code", "SAST", "code"), tab("iac", "IaC", "server-environment"), tab("secrets", "Secrets", "key"));
     }
     return el("nav", { class: "tabs", role: "tablist" }, tab("all", "All", "list-flat"), tab("code", "Code", "code"), tab("dependencies", "Deps", "package"), tab("secrets", "Secrets", "key"));
   }
@@ -748,7 +748,7 @@
     }
     box.classList.add("open");
     box.replaceChildren(
-      suggest.items.map((it, i) =>
+      ...suggest.items.map((it, i) =>
         el(
           "div",
           {

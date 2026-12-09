@@ -1,10 +1,13 @@
-import { spawnSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { promisify } from "node:util";
 import * as vscode from "vscode";
 import { LanguageClient, LanguageClientOptions, ResponseError, ServerOptions, State, WorkspaceEdit } from "vscode-languageclient/node";
-import { FouineSetupNeededError, resolveBinary, resolveFouineBinary } from "./binary";
+import { FouineSetupNeededError, resolveBinary, resolveFouineBinary, userLevelSetting, userLevelStringSetting } from "./binary";
+
+const execFileAsync = promisify(execFile);
 import { isEphemeralWorktreePath, LocalEngineStatus, sortStatuses, Status, statusBar, statusForPath } from "./format";
 import { FindingsPanel } from "./panel";
 import { isInsecureRemote, normalizeServer } from "./platform";
@@ -141,7 +144,7 @@ class Extension {
   }
 
   private async effectiveMode(): Promise<{ mode: ExtensionMode; server?: string }> {
-    const rawMode = vscode.workspace.getConfiguration("hibou").inspect<string>("mode")?.globalValue?.trim();
+    const rawMode = userLevelStringSetting("mode");
     const server = await resolveServer();
     if (rawMode === "local") return { mode: "local", server };
     if (rawMode === "connected") return { mode: "connected", server };
@@ -271,7 +274,9 @@ class Extension {
 
     // A hibou release older than the IDE support has no `lsp` command; say so
     // instead of letting the client restart it in a loop.
-    if (spawnSync(binary, ["lsp", "--help"], { stdio: "ignore", timeout: 10_000 }).status !== 0) {
+    try {
+      await execFileAsync(binary, ["lsp", "--help"], { timeout: 10_000 });
+    } catch {
       const msg = `${binary} has no 'lsp' command: the hibou server (${this.server}) runs a release older than the IDE support. Upgrade hibou, or set hibou.path to a newer hibou binary.`;
       this.log.error(msg);
       this.setStatuses([{ root: "", mode: "connected", state: "error", message: msg }]);
@@ -283,7 +288,7 @@ class Extension {
     if (token) env.HIBOU_TOKEN = token; // environment, never argv (ADR-042 §3)
 
     const cfg = vscode.workspace.getConfiguration("hibou");
-    const fouinePath = cfg.inspect<string>("fouine.path")?.globalValue?.trim() ?? "";
+    const fouinePath = userLevelStringSetting("fouine.path") ?? "";
     const serverOptions: ServerOptions = { command: binary, args: ["lsp"], options: { env } };
     const clientOptions: LanguageClientOptions = {
       documentSelector: [{ scheme: "file" }],
@@ -297,7 +302,7 @@ class Extension {
         pollSeconds: cfg.get<number>("pollSeconds") ?? 120,
         showSuppressed: cfg.get<boolean>("showSuppressed") ?? false,
         // Consent to send staged diffs is read from user settings only.
-        secretCheck: cfg.inspect<boolean>("secretCheck.enabled")?.globalValue === true,
+        secretCheck: userLevelSetting<boolean>("secretCheck.enabled") === true,
         localAnalysis: cfg.get<boolean>("localAnalysis.enabled") ?? true,
         fouinePath,
         includeWorktrees: cfg.get<boolean>("includeWorktrees") ?? false,
@@ -358,6 +363,9 @@ class Extension {
     this.serverRequests.clear();
     if (!client) return;
     try {
+      if (client.state === State.Running) {
+        await client.stop(2000);
+      }
       // dispose() also unregisters the commands the client registered, so it
       // runs on a stopped client too: one that crashed still holds them.
       await client.dispose();
@@ -424,7 +432,7 @@ class Extension {
   }
 
   private async setFouinePath(): Promise<void> {
-    const current = vscode.workspace.getConfiguration("hibou").inspect<string>("fouine.path")?.globalValue ?? "";
+    const current = userLevelStringSetting("fouine.path") ?? "";
     const value = await vscode.window.showInputBox({
       title: "Fouine binary path",
       value: current,
@@ -721,7 +729,7 @@ class Extension {
   private async checkStagedSecrets(): Promise<void> {
     if (!this.supports("hibou/secretCheck")) return;
     const cfg = vscode.workspace.getConfiguration("hibou");
-    if (cfg.inspect<boolean>("secretCheck.enabled")?.globalValue !== true) {
+    if (userLevelSetting<boolean>("secretCheck.enabled") !== true) {
       const enable = "Enable and Check";
       const pick = await vscode.window.showWarningMessage(
         "Check staged changes for secrets?",
@@ -871,7 +879,7 @@ function errorText(err: unknown): string {
 /** Server URL: the hibou.server user setting, HIBOU_SERVER, then the server
  * saved by `hibou login`. */
 async function resolveServer(): Promise<string | undefined> {
-  const configured = vscode.workspace.getConfiguration("hibou").inspect<string>("server")?.globalValue;
+  const configured = userLevelStringSetting("server");
   for (const candidate of [configured, process.env.HIBOU_SERVER, await cliConfigServer()]) {
     const s = candidate ? normalizeServer(candidate) : undefined;
     if (s) return s;
