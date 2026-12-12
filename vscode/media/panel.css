@@ -73,6 +73,10 @@ select:focus-visible {
   margin-top: 2px;
   color: var(--vscode-descriptionForeground);
   font-size: 0.92em;
+  line-height: 1.35;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .gate {
   margin-top: 8px;
@@ -156,8 +160,8 @@ select:focus-visible {
 
 /* ---- tabs (segmented control) ---- */
 .tabs {
-  display: flex;
-  flex-wrap: wrap;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 2px;
   margin: 10px 14px 0;
   padding: 2px;
@@ -165,17 +169,21 @@ select:focus-visible {
   background: var(--vscode-input-background);
 }
 .tab {
-  flex: 1 1 auto;
   min-width: 0;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 4px;
-  padding: 4px 5px;
+  gap: 2px;
+  padding: 4px 2px;
   border-radius: var(--radius);
   color: var(--vscode-descriptionForeground);
   white-space: nowrap;
-  font-size: 0.92em;
+  font-size: 0.85em;
+}
+@media (max-width: 360px) {
+  .tab .codicon {
+    display: none;
+  }
 }
 .tab-label {
   overflow: hidden;
@@ -187,11 +195,16 @@ select:focus-visible {
   box-shadow: 0 0 0 1px var(--vscode-widget-border, transparent);
 }
 .tab-count {
-  font-size: 0.85em;
-  padding: 0 5px;
+  font-size: 0.8em;
+  padding: 0 4px;
   border-radius: 8px;
   background: var(--vscode-badge-background);
   color: var(--vscode-badge-foreground);
+}
+.tab-count.zero {
+  background: transparent;
+  color: var(--vscode-descriptionForeground);
+  opacity: 0.65;
 }
 
 /* ---- toolbar ---- */
@@ -233,8 +246,18 @@ select:focus-visible {
 .row {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
+  align-items: center;
+  gap: 4px;
   margin-top: 8px;
+}
+.row select,
+.row .chip,
+.row .presets-btn {
+  height: 22px;
+  box-sizing: border-box;
+}
+.row > .icon-btn:last-child {
+  margin-left: auto;
 }
 select {
   padding: 2px 4px;
@@ -250,9 +273,9 @@ select {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 2px 8px;
+  padding: 2px 6px;
   border-radius: 10px;
-  font-size: 0.92em;
+  font-size: 0.88em;
   color: var(--vscode-descriptionForeground);
   border: 1px solid var(--vscode-widget-border, var(--vscode-input-border, transparent));
 }
@@ -811,6 +834,73 @@ select {
   background: var(--vscode-toolbar-hoverBackground);
 }
 
+.rescan-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 8px;
+  flex-wrap: wrap;
+}
+.rescan-toggle {
+  display: inline-flex;
+  border: 1px solid var(--vscode-widget-border, rgba(128, 128, 128, 0.35));
+  border-radius: var(--radius);
+  overflow: hidden;
+}
+.rescan-seg {
+  padding: 2px 8px;
+  font-size: 0.85em;
+  color: var(--vscode-descriptionForeground);
+  background: transparent;
+}
+.rescan-seg:hover {
+  color: var(--vscode-foreground);
+  background: var(--vscode-toolbar-hoverBackground);
+}
+.rescan-seg.active {
+  background: var(--vscode-button-background);
+  color: var(--vscode-button-foreground);
+  font-weight: 600;
+}
+.rescan-now {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 10px;
+  border-radius: var(--radius);
+  font-size: 0.85em;
+  font-weight: 500;
+  border: 1px solid var(--vscode-button-border, transparent);
+  background: var(--vscode-button-secondaryBackground);
+  color: var(--vscode-button-secondaryForeground);
+}
+.rescan-now:hover:not(:disabled) {
+  background: var(--vscode-button-secondaryHoverBackground, var(--vscode-button-secondaryBackground));
+  filter: brightness(1.06);
+}
+.rescan-now:disabled {
+  opacity: 0.65;
+  cursor: default;
+}
+.rescan-now.primary {
+  background: var(--vscode-button-background);
+  color: var(--vscode-button-foreground);
+  font-weight: 600;
+}
+.rescan-now.primary:hover:not(:disabled) {
+  background: var(--vscode-button-hoverBackground, var(--vscode-button-background));
+  filter: none;
+}
+.stale-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--vscode-editorWarning-foreground, #cca700);
+  font-size: 0.85em;
+  white-space: nowrap;
+}
+
 .empty.welcome .actions {
   flex-wrap: wrap;
   justify-content: center;
@@ -926,11 +1016,23 @@ select {
 .flow-toggle:hover {
   text-decoration: underline;
 }
+.rule-pill {
+  flex: none;
+  font-family: var(--vscode-editor-font-family);
+  font-size: 0.85em;
+  line-height: 1.4;
+  padding: 0 4px;
+  border-radius: 3px;
+  background: var(--vscode-textCodeBlock-background, rgba(128, 128, 128, 0.14));
+  color: var(--vscode-foreground);
+}
 .flow-steps {
   display: flex;
   flex-direction: column;
   gap: 2px;
-  padding: 2px 14px 6px 46px;
+  margin-left: 38px;
+  padding: 2px 14px 6px 8px;
+  border-left: 1px solid var(--vscode-tree-indentGuidesStroke, rgba(128, 128, 128, 0.35));
 }
 .flow-step {
   display: flex;

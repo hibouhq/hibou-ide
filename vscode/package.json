@@ -88,6 +88,15 @@
           "default": true,
           "description": "Keep live local Fouine analysis active in Connected Mode (including when signed out, offline, or on untracked repositories)."
         },
+        "hibou.rescanMode": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "manual"
+          ],
+          "default": "auto",
+          "description": "Control when local analysis rescans: 'auto' updates on edits and saves, 'manual' rescans only when you click Rescan / Refresh."
+        },
         "hibou.includeWorktrees": {
           "type": "boolean",
           "default": false,
@@ -172,6 +181,11 @@
         "icon": "$(refresh)"
       },
       {
+        "command": "hibou.toggleRescanMode",
+        "title": "Toggle Auto / Manual Rescan",
+        "category": "hibou"
+      },
+      {
         "command": "hibou.openRepo",
         "title": "Open Repository in hibou",
         "category": "hibou",
@@ -251,11 +265,6 @@
         }
       ],
       "view/title": [
-        {
-          "command": "hibou.refresh",
-          "when": "view == hibou.findings",
-          "group": "navigation"
-        },
         {
           "command": "hibou.openRepo",
           "when": "view == hibou.findings && hibou.mode == 'connected'",

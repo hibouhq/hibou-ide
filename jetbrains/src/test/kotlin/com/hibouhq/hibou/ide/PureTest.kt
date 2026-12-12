@@ -6,6 +6,8 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.ByteArrayOutputStream
+import java.nio.charset.StandardCharsets
 
 class PureTest {
     @Test
@@ -92,5 +94,103 @@ class PureTest {
         assertEquals("1.2k", formatCompactCount(1240))
         assertEquals("1.0k", formatCompactCount(1000))
         assertEquals("13k", formatCompactCount(12500))
+    }
+
+    @Test
+    fun scanTimingAndLocalMeta() {
+        assertEquals("", formatScanMs(null))
+        assertEquals("", formatScanMs(-1L))
+        assertEquals("0 ms", formatScanMs(0L))
+        assertEquals("42 ms", formatScanMs(42L))
+        assertEquals("987 ms", formatScanMs(987L))
+        assertEquals("1.0 s", formatScanMs(1000L))
+        assertEquals("2.3 s", formatScanMs(2340L))
+
+        val modern = JsonParser.parseString(
+            """{"root":"/repo","state":"ready","engineVersion":"0.2.0","ruleCount":762,"indexedFiles":1587,"lastScanMs":980,"counts":{"high":2}}""",
+        ).asJsonObject
+        val normalized = normalizeFouineStatus(modern)
+        assertEquals("ready", normalized.str("state"))
+        assertEquals("local", normalized.str("mode"))
+        assertEquals("/repo", normalized.str("root"))
+        assertEquals(1587, normalized.obj("local")?.get("indexedFiles")?.asInt)
+        assertEquals(980L, normalized.obj("local")?.get("lastScanMs")?.asLong)
+        assertEquals("Fouine v0.2.0 · 762 rules · 1,587 files · 980 ms", localMetaLabel(normalized))
+
+        val indexing = normalizeFouineStatus(
+            JsonParser.parseString("""{"workspaceRoot":"/repo","state":"indexing"}""").asJsonObject,
+        )
+        assertEquals(true, indexing.obj("local")?.get("scanning")?.asBoolean)
+        assertEquals("hibou (local): scanning…", statusText(indexing))
+
+        val errored = normalizeFouineStatus(
+            JsonParser.parseString("""{"state":"error","message":"boom"}""").asJsonObject,
+            fallbackRoot = "/fallback",
+        )
+        assertEquals("error", errored.str("state"))
+        assertEquals("boom", errored.str("message"))
+        assertEquals("/fallback", errored.str("root"))
+
+        val legacy = normalizeFouineStatus(
+            JsonParser.parseString("""{"filesScanned":12,"ruleCount":10}""").asJsonObject,
+            fallbackRoot = "/legacy",
+        )
+        assertEquals("Fouine · 10 rules · 12 files", localMetaLabel(legacy))
+    }
+
+    @Test
+    fun manualModeGatingOutputStream() {
+        fun lspFrame(json: String): ByteArray {
+            val body = json.toByteArray(StandardCharsets.UTF_8)
+            val header = "Content-Length: ${body.size}\r\n\r\n".toByteArray(StandardCharsets.US_ASCII)
+            return header + body
+        }
+
+        val downstream = ByteArrayOutputStream()
+        var manual = false
+        var dirtyCount = 0
+        val gate = ManualModeGatingOutputStream(
+            delegate = downstream,
+            isManual = { manual },
+            onManualDirty = { dirtyCount++ },
+        )
+
+        val didOpen = """{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"uri":"file:///a.go"}}"""
+        val didChange = """{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"text":"café 🔒"}}"""
+        val didSave = """{"jsonrpc":"2.0","method":"textDocument/didSave","params":{"uri":"file:///a.go"}}"""
+        val didClose = """{"jsonrpc":"2.0","method":"textDocument/didClose","params":{"uri":"file:///a.go"}}"""
+        val watched = """{"jsonrpc":"2.0","method":"workspace/didChangeWatchedFiles","params":{"changes":[]}}"""
+        val rescanReq = """{"jsonrpc":"2.0","id":7,"method":"fouine/rescan"}"""
+        val hoverReq = """{"jsonrpc":"2.0","id":8,"method":"textDocument/hover"}"""
+
+        // Auto mode: everything passes through untouched, even when concatenated in one write.
+        gate.write(lspFrame(didOpen) + lspFrame(didChange))
+        assertEquals(0, dirtyCount)
+        assertEquals(
+            String(lspFrame(didOpen) + lspFrame(didChange), StandardCharsets.UTF_8),
+            downstream.toString(StandardCharsets.UTF_8),
+        )
+
+        // Manual mode: didOpen/didClose/didChangeWatchedFiles are dropped silently;
+        // didChange/didSave are dropped and fire onManualDirty; requests with id always pass.
+        downstream.reset()
+        manual = true
+        val combinedManual = lspFrame(didOpen) +
+            lspFrame(watched) +
+            lspFrame(didClose) +
+            lspFrame(rescanReq) +
+            lspFrame(didChange) +
+            lspFrame(hoverReq) +
+            lspFrame(didSave)
+        for (byteVal in combinedManual) {
+            gate.write(byteVal.toInt() and 0xFF)
+        }
+        gate.flush()
+
+        assertEquals(2, dirtyCount)
+        assertEquals(
+            String(lspFrame(rescanReq) + lspFrame(hoverReq), StandardCharsets.UTF_8),
+            downstream.toString(StandardCharsets.UTF_8),
+        )
     }
 }

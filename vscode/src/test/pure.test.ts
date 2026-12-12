@@ -2,10 +2,12 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   countsLabel,
+  effectiveQuery,
   formatCompactCount,
   formatRepoLabels,
   isEphemeralWorktreePath,
   isRawUuid,
+  migrateLegacyTabQuery,
   sortStatuses,
   Status,
   statusBar,
@@ -151,6 +153,19 @@ test("worktree detection, UUID suppression, and compact counts behave cleanly", 
   assert.equal(formatCompactCount(1000), "1.0k");
   assert.equal(formatCompactCount(1240), "1.2k");
   assert.equal(formatCompactCount(12500), "13k");
+
+  assert.equal(effectiveQuery("local", "code", ""), "category:sast");
+  assert.equal(effectiveQuery("local", "code", "severity:high"), "category:sast severity:high");
+  assert.equal(effectiveQuery("local", "code", "category:iac"), "category:iac");
+  assert.equal(effectiveQuery("connected", "code", ""), "-type:dependency,container,malware,secret");
+  assert.deepEqual(migrateLegacyTabQuery("all", "-type:dependency,container,malware,secret severity:high"), {
+    tab: "code",
+    query: "severity:high",
+  });
+  assert.deepEqual(migrateLegacyTabQuery("all", "category:iac"), {
+    tab: "iac",
+    query: "",
+  });
 });
 
 test("sortStatuses and formatRepoLabels prioritize workspace root, omit shared org, and disambiguate worktrees", () => {

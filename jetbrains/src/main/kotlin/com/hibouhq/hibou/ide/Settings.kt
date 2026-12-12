@@ -31,8 +31,12 @@ class HibouSettings : SimplePersistentStateComponent<HibouSettings.S>(S()) {
         var pollSeconds by property(120)
         var showSuppressed by property(false)
         var coverageEnabled by property(false)
+        var rescanMode by string("auto")
         var localPresetsJson by string("[]")
     }
+
+    fun effectiveRescanMode(): String =
+        if (state.rescanMode?.trim()?.lowercase() == "manual") "manual" else "auto"
 
     fun effectiveMode(): String {
         return when (state.mode?.trim()?.lowercase()) {

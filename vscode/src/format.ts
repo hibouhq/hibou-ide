@@ -72,6 +72,57 @@ export function isRawUuid(value: string | undefined): boolean {
   return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value.trim());
 }
 
+export type FindingTab = "all" | "code" | "iac" | "dependencies" | "secrets";
+
+const LEGACY_TAB_MAP: Record<string, FindingTab> = {
+  "-type:dependency,container,malware,secret": "code",
+  "category:sast": "code",
+  "category:iac": "iac",
+  "type:dependency,container,malware": "dependencies",
+  "type:secret": "secrets",
+};
+
+export function migrateLegacyTabQuery(tab: FindingTab | undefined, query: string | undefined): { tab: FindingTab; query: string } {
+  const currentTab: FindingTab = tab || "all";
+  const raw = (query ?? "").trim();
+  if (!raw) return { tab: currentTab, query: "" };
+  const tokens = raw.split(/\s+/);
+  let extracted: FindingTab | undefined;
+  const kept: string[] = [];
+  for (const tok of tokens) {
+    const mapped = LEGACY_TAB_MAP[tok];
+    if (mapped && !extracted) {
+      extracted = mapped;
+    } else {
+      kept.push(tok);
+    }
+  }
+  if (!extracted) return { tab: currentTab, query: raw };
+  return {
+    tab: currentTab === "all" ? extracted : currentTab,
+    query: kept.join(" ").trim(),
+  };
+}
+
+export function effectiveQuery(mode: "unset" | "local" | "connected", tab: FindingTab, query: string): string {
+  const q = query.trim();
+  if (/(^|\s)(?:-?type:\S+|category:\S+)/.test(q)) {
+    return q;
+  }
+  let term = "";
+  if (mode === "local") {
+    if (tab === "code") term = "category:sast";
+    else if (tab === "iac") term = "category:iac";
+    else if (tab === "secrets") term = "category:secret";
+  } else {
+    if (tab === "code") term = "-type:dependency,container,malware,secret";
+    else if (tab === "iac") term = "category:iac";
+    else if (tab === "dependencies") term = "type:dependency,container,malware";
+    else if (tab === "secrets") term = "type:secret";
+  }
+  return [term, q].filter(Boolean).join(" ");
+}
+
 export interface RepoDisplayLabel {
   label: string;
   detail: string;

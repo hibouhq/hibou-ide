@@ -104,6 +104,8 @@
       return u;
     }
   }
+  const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  const isRawUuid = (v) => typeof v === "string" && UUID_RE.test(v.trim());
 
   function tabOf(f) {
     if (f.category === "iac") return "iac";
@@ -121,19 +123,33 @@
     dependencies: "type:dependency,container,malware",
     secrets: "type:secret",
   };
-  const TYPE_TERM = /(^|\s)(?:-?type:\S+|category:iac\b)/g;
+  const TYPE_TERM = /(^|\s)(?:-?type:\S+|category:\S+)/g;
 
   function activeTab(query) {
-    if (!query.trim()) return "all";
+    if (!query || !query.trim()) return "all";
     const terms = (query.match(TYPE_TERM) || []).map((t) => t.trim());
     if (terms.length !== 1) return "all";
+    if (terms[0] === "category:sast") return "code";
+    if (terms[0] === "category:secret") return "secrets";
+    if (terms[0] === "category:dependency") return "dependencies";
     return Object.keys(TAB_TERMS).find((k) => k !== "all" && TAB_TERMS[k] === terms[0]) || "all";
   }
 
+  function currentTab() {
+    const q = (data.state && data.state.query) || "";
+    if (/(^|\s)(?:-?type:\S+|category:\S+)/.test(q)) return activeTab(q);
+    return (data.state && data.state.tab) || "all";
+  }
+
   function withTab(query, tab) {
-    const rest = query.replace(TYPE_TERM, " ").replace(/\s+/g, " ").trim();
+    const rest = (query || "").replace(TYPE_TERM, " ").replace(/\s+/g, " ").trim();
     const term = TAB_TERMS[tab] || "";
     return term ? `${term}${rest ? " " + rest : ""}` : rest;
+  }
+
+  function formatScanMs(ms) {
+    if (typeof ms !== "number" || !isFinite(ms)) return "";
+    return ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(1)} s`;
   }
 
   function visibleFindings() {
@@ -219,9 +235,9 @@
       const l = st.local || {};
       const parts = ["Fouine" + (l.version ? ` v${l.version}` : "")];
       if (l.ruleCount) parts.push(`${l.ruleCount} rules`);
-      if (l.indexedFiles !== undefined) parts.push(`${l.indexedFiles} files`);
-      if (l.lastScanMs !== undefined) parts.push(`${l.lastScanMs} ms`);
-      scan = parts.join(" · ");
+      if (l.indexedFiles !== undefined) parts.push(`${Number(l.indexedFiles).toLocaleString()} files`);
+      if (l.lastScanMs !== undefined) parts.push(formatScanMs(l.lastScanMs));
+      scan = parts.filter(Boolean).join(" · ");
     } else if (multiRepo()) {
       scan = `Findings across ${readyRepos().length} repositories`;
     } else if (st.snapshot) {
@@ -247,6 +263,80 @@
         ? el("button", { class: "mode-pill", title: "Connect to a Hibou server", onclick: () => send({ type: "command", command: "hibou.connect" }) }, icon("plug"), " Connect")
         : null;
 
+    const isManual = data.rescanMode === "manual";
+    const isStale = isManual && Boolean(data.rescanStale);
+    const isRescanning = Boolean(data.rescanning);
+    const rescanAction = isRescanning
+      ? el(
+          "button",
+          {
+            class: "rescan-now",
+            disabled: true,
+            title: "Rescanning workspace…",
+          },
+          icon("refresh", "codicon-modifier-spin"),
+          " Scanning…",
+        )
+      : el(
+          "button",
+          {
+            class: `rescan-now${isStale ? " primary" : ""}`,
+            title: isStale
+              ? "Files changed while in Manual mode. Click to rescan now."
+              : data.mode === "local"
+                ? "Rescan workspace now"
+                : "Refresh findings & rescan",
+            onclick: () => send({ type: "refresh" }),
+          },
+          icon("refresh"),
+          " Rescan",
+        );
+
+    const staleNotice =
+      isStale && !isRescanning
+        ? el(
+            "span",
+            {
+              class: "stale-inline",
+              role: "status",
+              title: "Files changed since last scan",
+            },
+            icon("warning"),
+            " Outdated",
+          )
+        : null;
+
+    const rescanBar = el(
+      "div",
+      { class: "rescan-bar" },
+      el(
+        "div",
+        { class: "rescan-toggle", role: "group", "aria-label": "Rescan mode" },
+        el(
+          "button",
+          {
+            class: `rescan-seg${isManual ? "" : " active"}`,
+            "aria-pressed": !isManual,
+            title: "Auto: rescan automatically on edits and saves",
+            onclick: () => isManual && send({ type: "setRescanMode", mode: "auto" }),
+          },
+          "Auto",
+        ),
+        el(
+          "button",
+          {
+            class: `rescan-seg${isManual ? " active" : ""}`,
+            "aria-pressed": isManual,
+            title: "Manual: pause continuous detection and rescan only when requested",
+            onclick: () => !isManual && send({ type: "setRescanMode", mode: "manual" }),
+          },
+          "Manual",
+        ),
+      ),
+      staleNotice,
+      rescanAction,
+    );
+
     return el(
       "section",
       { class: "overview" },
@@ -259,7 +349,8 @@
         el("span", { class: "spacer" }),
         modeAction,
       ),
-      el("div", { class: "scan", text: scan }),
+      el("div", { class: "scan", text: scan, title: scan || undefined }),
+      rescanBar,
       gate,
       el(
         "div",
@@ -300,13 +391,15 @@
             ` ${kevCount(all)} known exploited`,
           )
         : null,
-      el(
-        "div",
-        { class: "legend" },
-        total
-          ? SEVERITIES.filter((s) => c[s]).map((s) => el("span", { class: "legend-item" }, el("span", { class: `dot sev-${s}` }), `${c[s]} ${s}`))
-          : el("span", { class: "muted", text: data.loading ? "Loading findings…" : "No open findings" }),
-      ),
+      total || !data.loading
+        ? el(
+            "div",
+            { class: "legend" },
+            total
+              ? SEVERITIES.filter((s) => c[s]).map((s) => el("span", { class: "legend-item" }, el("span", { class: `dot sev-${s}` }), `${c[s]} ${s}`))
+              : el("span", { class: "muted", text: "No open findings" }),
+          )
+        : null,
     );
   }
 
@@ -369,7 +462,8 @@
   // ---- tabs and toolbar ---------------------------------------------------
   function tabs() {
     if (!isShowingFindings(data.status)) return el("span");
-    const current = activeTab(data.state.query);
+    const current = currentTab();
+    const explicitType = /(^|\s)(?:-?type:\S+|category:\S+)/.test(data.state.query || "");
     const list = (data.all || data.findings).filter((f) => !muted(f));
     const countFor = (id) => (id === "all" ? list.length : list.filter((f) => tabOf(f) === id).length);
     const tab = (id, label, iconName) => {
@@ -381,15 +475,19 @@
           class: `tab${on ? " active" : ""}`,
           role: "tab",
           "aria-selected": on,
-          title: id === "all" ? "Show all findings" : on ? "Show all findings" : `Filter: ${TAB_TERMS[id]}`,
+          title: id === "all" ? "Show all findings" : `Filter to ${label}`,
           onclick: () => {
-            draftQuery = null;
-            setView({ tab: id, query: withTab(data.state.query, id) });
+            if (explicitType) {
+              draftQuery = null;
+              setView({ tab: id, query: withTab(data.state.query, "all") });
+            } else {
+              setView({ tab: id });
+            }
           },
         },
         icon(iconName),
         el("span", { class: "tab-label", text: label }),
-        el("span", { class: "tab-count", text: compactCount(n) }),
+        el("span", { class: `tab-count${n === 0 ? " zero" : ""}`, text: compactCount(n) }),
       );
     };
     if (data.mode === "local") {
@@ -606,7 +704,7 @@
   }
 
   function collapseAllButton() {
-    const by = activeTab(data.state.query) === "dependencies" ? "package" : data.state.groupBy;
+    const by = currentTab() === "dependencies" ? "package" : data.state.groupBy;
     const list = visibleFindings();
     let keys;
     if (multiRepo()) {
@@ -780,22 +878,26 @@
         return el(
           "section",
           { class: "empty small" },
-          icon("loading", "big spin"),
+          icon("loading", "big codicon-modifier-spin"),
           el("div", { class: "muted", text: "Loading findings…" }),
         );
       }
-      const hasFilter = !!(st.query || st.thisFile || st.hideUnconfirmed);
+      const tabFiltered = !!(st.tab && st.tab !== "all");
+      const queryFiltered = !!(st.query || st.thisFile || st.hideUnconfirmed);
+      const hasFilter = queryFiltered || tabFiltered;
       return el(
         "section",
         { class: "empty small" },
         icon(hasFilter ? "filter" : "check", hasFilter ? "big" : "big ok"),
         el("div", { class: "muted", text: hasFilter ? "Nothing matches the filter." : "No open findings." }),
-        hasFilter
-          ? el("button", { class: "btn", onclick: () => ((draftQuery = null), setView({ query: "", thisFile: false, hideUnconfirmed: false })) }, "Clear filter")
-          : null,
+        queryFiltered
+          ? el("button", { class: "btn", onclick: () => ((draftQuery = null), setView({ tab: "all", query: "", thisFile: false, hideUnconfirmed: false })) }, "Clear filter")
+          : tabFiltered
+            ? el("button", { class: "btn", onclick: () => setView({ tab: "all" }) }, "Show all")
+            : null,
       );
     }
-    const by = activeTab(st.query) === "dependencies" ? "package" : st.groupBy;
+    const by = currentTab() === "dependencies" ? "package" : st.groupBy;
 
     // Only show CVSS | EPSS column header when at least one expanded row actually displays risk metrics.
     const anyExpandedRisk = list.some((f) => {
@@ -1029,11 +1131,12 @@
   function row(f, by, risky) {
     const line = f.range.start.line + 1;
     const advId = isRawUuid(f.advisoryId) ? undefined : f.advisoryId;
+    const showRulePill = !!(f.rule && !f.history && !advId && !f.package && !f.component);
     let sub;
     if (f.history) sub = `in git history · ${(f.commit || "").slice(0, 7)}`;
     else if (advId || f.package || f.component) sub = [advId, by !== "package" && (f.component || f.package), f.version && !advId ? f.version : ""].filter(Boolean).join(" · ");
-    else if (by === "file") sub = [f.rule, f.uri ? `L${line}` : ""].filter(Boolean).join(" · ");
-    else sub = [f.rule, f.path ? `${f.path.split("/").pop()}${f.uri ? ":" + line : ""}` : ""].filter(Boolean).join(" · ");
+    else if (by === "file") sub = f.uri ? `L${line}` : "";
+    else sub = f.path ? `${f.path.split("/").pop()}${f.uri ? ":" + line : ""}` : "";
 
     const marks = [];
     if (f.history) marks.push(["history", "mark-warn", `No longer in the code, still in git history (commit ${(f.commit || "").slice(0, 7)}): rotate the secret`]);
@@ -1086,10 +1189,11 @@
           "span",
           { class: "body" },
           el("span", { class: "title", text: f.title || f.rule || advId || "finding" }),
-          sub || marks.length || originBadge || hasFlow
+          sub || showRulePill || marks.length || originBadge || hasFlow
             ? el(
                 "span",
                 { class: "sub" },
+                showRulePill ? el("span", { class: "rule-pill", text: f.rule }) : null,
                 sub ? el("span", { class: "sub-text", text: sub }) : null,
                 originBadge,
                 hasFlow

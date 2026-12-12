@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import * as vscode from "vscode";
 import { LanguageClient, State } from "vscode-languageclient/node";
 import type { ExtensionMode } from "./extension";
-import { formatRepoLabels, isRawUuid, Status } from "./format";
+import { effectiveQuery, formatRepoLabels, isRawUuid, migrateLegacyTabQuery, Status } from "./format";
 
 export interface CodeFlowHop {
   uri: string;
@@ -89,6 +89,7 @@ type FromWebview =
   | { type: "open"; uri: string; line: number; column?: number }
   | { type: "openWeb"; url: string }
   | { type: "setView"; patch: Partial<ViewState> }
+  | { type: "setRescanMode"; mode: "auto" | "manual" }
   | { type: "refresh" }
   | { type: "command"; command: string }
   | { type: "cweSets" }
@@ -128,8 +129,14 @@ export class FindingsPanel implements vscode.WebviewViewProvider, vscode.Disposa
     private readonly supports: (request: string) => boolean,
     private readonly statuses: () => Status[],
     private readonly mode: () => ExtensionMode,
+    private readonly rescanMode: () => "auto" | "manual" = () => "auto",
+    private readonly rescanStale: () => boolean = () => false,
+    private readonly rescanning: () => boolean = () => false,
   ) {
-    this.state = { ...defaultView, ...context.workspaceState.get<Partial<ViewState>>(stateKey, {}) };
+    const saved = context.workspaceState.get<Partial<ViewState>>(stateKey, {});
+    const merged = { ...defaultView, ...saved };
+    const migrated = migrateLegacyTabQuery(merged.tab, merged.query);
+    this.state = { ...merged, tab: migrated.tab, query: migrated.query };
     this.subs.push(
       // Switching to a file of another repository switches the panel to it.
       vscode.window.onDidChangeActiveTextEditor(() =>
@@ -211,6 +218,9 @@ export class FindingsPanel implements vscode.WebviewViewProvider, vscode.Disposa
     void this.view?.webview.postMessage({
       type: "update",
       mode: this.mode(),
+      rescanMode: this.rescanMode(),
+      rescanStale: this.rescanStale(),
+      rescanning: this.rescanning(),
       state: this.state,
       status,
       findings: this.findings,
@@ -252,8 +262,9 @@ export class FindingsPanel implements vscode.WebviewViewProvider, vscode.Disposa
         try {
           const all = await client.sendRequest<{ findings: PanelFinding[] }>("fouine/findings", {});
           this.all = sanitizeFindings(all.findings ?? []);
-          if (this.state.query) {
-            const res = await client.sendRequest<{ findings: PanelFinding[]; error?: string }>("fouine/findings", { query: this.state.query });
+          const q = effectiveQuery(mode, this.state.tab, this.state.query);
+          if (q) {
+            const res = await client.sendRequest<{ findings: PanelFinding[]; error?: string }>("fouine/findings", { query: q });
             this.findings = sanitizeFindings(res.findings ?? []);
             this.error = res.error ?? "";
           } else {
@@ -277,8 +288,9 @@ export class FindingsPanel implements vscode.WebviewViewProvider, vscode.Disposa
       try {
         const all = await client.sendRequest<{ findings: PanelFinding[] }>("hibou/findings", { root });
         this.all = sanitizeFindings(all.findings ?? []);
-        if (this.state.query) {
-          const res = await client.sendRequest<{ findings: PanelFinding[]; error?: string }>("hibou/findings", { root, query: this.state.query });
+        const q = effectiveQuery(mode, this.state.tab, this.state.query);
+        if (q) {
+          const res = await client.sendRequest<{ findings: PanelFinding[]; error?: string }>("hibou/findings", { root, query: q });
           this.findings = sanitizeFindings(res.findings ?? []);
           this.error = res.error ?? "";
         } else {
@@ -339,13 +351,19 @@ export class FindingsPanel implements vscode.WebviewViewProvider, vscode.Disposa
         return;
       case "setView": {
         const queryChanged =
-          (msg.patch.query !== undefined && msg.patch.query !== this.state.query) || (msg.patch.root !== undefined && msg.patch.root !== this.state.root);
+          (msg.patch.tab !== undefined && msg.patch.tab !== this.state.tab) ||
+          (msg.patch.query !== undefined && msg.patch.query !== this.state.query) ||
+          (msg.patch.root !== undefined && msg.patch.root !== this.state.root);
         this.state = { ...this.state, ...msg.patch };
         await this.context.workspaceState.update(stateKey, this.state);
         if (queryChanged) this.refresh(0);
         else this.post();
         return;
       }
+      case "setRescanMode":
+        await vscode.workspace.getConfiguration("hibou").update("rescanMode", msg.mode === "manual" ? "manual" : "auto", vscode.ConfigurationTarget.Global);
+        this.post();
+        return;
       case "refresh":
         await vscode.commands.executeCommand("hibou.refresh");
         this.refresh(0);
@@ -479,12 +497,12 @@ export class FindingsPanel implements vscode.WebviewViewProvider, vscode.Disposa
 <meta charset="UTF-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource}; font-src ${webview.cspSource}; script-src 'nonce-${nonce}';">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<link rel="stylesheet" href="${uri(codicons, "codicon.css")}">
-<link rel="stylesheet" href="${uri(media, "panel.css")}">
+<link rel="stylesheet" href="${uri(codicons, "codicon.css")}?v=${nonce}">
+<link rel="stylesheet" href="${uri(media, "panel.css")}?v=${nonce}">
 </head>
 <body>
 <div id="app"></div>
-<script nonce="${nonce}" src="${uri(media, "panel.js")}"></script>
+<script nonce="${nonce}" src="${uri(media, "panel.js")}?v=${nonce}"></script>
 </body>
 </html>`;
   }

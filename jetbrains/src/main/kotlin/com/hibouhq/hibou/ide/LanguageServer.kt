@@ -7,10 +7,12 @@ import com.google.gson.JsonParser
 import com.intellij.execution.configurations.GeneralCommandLine
 import com.intellij.ide.trustedProjects.TrustedProjects
 import com.intellij.openapi.Disposable
+import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.PathManager
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.components.service
 import com.intellij.openapi.diagnostic.logger
+import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.util.messages.Topic
@@ -23,10 +25,15 @@ import org.eclipse.lsp4j.WorkspaceEdit
 import org.eclipse.lsp4j.jsonrpc.services.JsonNotification
 import org.eclipse.lsp4j.jsonrpc.services.JsonRequest
 import org.eclipse.lsp4j.services.LanguageServer
+import java.io.ByteArrayOutputStream
+import java.io.OutputStream
 import java.net.InetAddress
+import java.nio.charset.StandardCharsets
 import java.nio.file.Path
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.atomic.AtomicLong
 
 const val SERVER_ID = "hibou"
 
@@ -77,6 +84,27 @@ class HibouServerFactory : LanguageServerFactory {
 class HibouConnectionProvider(private val project: Project) : OSProcessStreamConnectionProvider() {
     private var resolvedMode: String = ""
     private var resolvedServer: String? = null
+
+    @Volatile
+    private var lastRawOutput: OutputStream? = null
+
+    @Volatile
+    private var gatedOutput: OutputStream? = null
+
+    override fun getOutputStream(): OutputStream {
+        val raw = super.getOutputStream()
+        if (raw === lastRawOutput) {
+            gatedOutput?.let { return it }
+        }
+        val wrapped = ManualModeGatingOutputStream(
+            delegate = raw,
+            isManual = { HibouSettings.get().effectiveRescanMode() == "manual" },
+            onManualDirty = { HibouProjectService.get(project).markManualDirty() },
+        )
+        lastRawOutput = raw
+        gatedOutput = wrapped
+        return wrapped
+    }
 
     override fun start() {
         val svc = HibouProjectService.get(project)
@@ -255,7 +283,93 @@ class HibouProjectService(private val project: Project) : Disposable {
     @Volatile
     private var protocolChecked = false
 
+    private val statusVersionCounter = AtomicLong(0)
+    val statusVersion: Long
+        get() = statusVersionCounter.get()
+
+    @Volatile
+    var manualDirty: Boolean = false
+        private set
+
+    @Volatile
+    var rescanning: Boolean = false
+        private set
+
     fun isLocalMode(): Boolean = activeMode == "local"
+
+    fun rescanMode(): String = HibouSettings.get().effectiveRescanMode()
+
+    fun markManualDirty() {
+        if (manualDirty || rescanMode() != "manual") return
+        manualDirty = true
+        project.messageBus.syncPublisher(HibouStatusListener.TOPIC).statusChanged()
+    }
+
+    fun setRescanMode(mode: String) {
+        val next = if (mode.trim().lowercase() == "manual") "manual" else "auto"
+        if (rescanMode() == next) return
+        HibouSettings.get().state.rescanMode = next
+        onRescanModeChanged()
+    }
+
+    fun toggleRescanMode() {
+        setRescanMode(if (rescanMode() == "manual") "auto" else "manual")
+    }
+
+    fun onRescanModeChanged() {
+        if (rescanMode() == "auto") {
+            manualDirty = false
+        }
+        project.messageBus.syncPublisher(HibouStatusListener.TOPIC).statusChanged()
+        if (rescanMode() == "auto" && activeMode in setOf("local", "connected")) {
+            rescan()
+        }
+    }
+
+    fun rescan() {
+        if (rescanning) return
+        rescanning = true
+        project.messageBus.syncPublisher(HibouStatusListener.TOPIC).statusChanged()
+        fun finish(clearDirty: Boolean) {
+            if (clearDirty) manualDirty = false
+            rescanning = false
+            project.messageBus.syncPublisher(HibouStatusListener.TOPIC).statusChanged()
+        }
+        ApplicationManager.getApplication().invokeLater {
+            if (project.isDisposed) {
+                finish(false)
+                return@invokeLater
+            }
+            runCatching { FileDocumentManager.getInstance().saveAllDocuments() }
+            if (isLocalMode()) {
+                server()
+                    .thenCompose { it?.fouineRescan() ?: CompletableFuture.completedFuture(null) }
+                    .whenComplete { res, err ->
+                        if (err == null && res != null) {
+                            manualDirty = false
+                            rescanning = false
+                            onFouineStatus(res)
+                        } else {
+                            if (err != null) logger<HibouProjectService>().info("fouine rescan failed: ${err.message}")
+                            finish(false)
+                        }
+                    }
+            } else {
+                server()
+                    .thenCompose { it?.refresh() ?: CompletableFuture.completedFuture(null) }
+                    .whenComplete { list, err ->
+                        if (err == null && list != null) {
+                            manualDirty = false
+                            rescanning = false
+                            setStatuses(list)
+                        } else {
+                            if (err != null) logger<HibouProjectService>().info("hibou refresh failed: ${err.message}")
+                            finish(false)
+                        }
+                    }
+            }
+        }
+    }
 
     fun supports(method: String): Boolean {
         if (serverRequests.isEmpty()) {
@@ -275,6 +389,7 @@ class HibouProjectService(private val project: Project) : Disposable {
         }
         statuses = listOf(st)
         activeFindings = emptyList()
+        statusVersionCounter.incrementAndGet()
         project.messageBus.syncPublisher(HibouStatusListener.TOPIC).statusChanged()
     }
 
@@ -286,45 +401,23 @@ class HibouProjectService(private val project: Project) : Disposable {
             r.isNotEmpty() && r != root
         } + status
         statuses = filterAndSortStatuses(updated)
+        statusVersionCounter.incrementAndGet()
         project.messageBus.syncPublisher(HibouStatusListener.TOPIC).statusChanged()
     }
 
     fun onFouineStatus(raw: JsonObject) {
         activeMode = "local"
-        val normalized = normalizeFouineStatus(raw)
+        val normalized = normalizeFouineStatus(raw, project.basePath.orEmpty())
         statuses = filterAndSortStatuses(listOf(normalized))
+        statusVersionCounter.incrementAndGet()
         project.messageBus.syncPublisher(HibouStatusListener.TOPIC).statusChanged()
     }
 
     fun setStatuses(list: JsonArray) {
         val rawList = list.map { it.asJsonObject }
         statuses = filterAndSortStatuses(rawList)
+        statusVersionCounter.incrementAndGet()
         project.messageBus.syncPublisher(HibouStatusListener.TOPIC).statusChanged()
-    }
-
-    private fun normalizeFouineStatus(raw: JsonObject): JsonObject {
-        val root = raw.str("workspaceRoot").ifEmpty { raw.str("root").ifEmpty { project.basePath.orEmpty() } }
-        val counts = raw.obj("counts") ?: JsonObject()
-        val scanning = raw.get("scanning")?.asBoolean == true
-        val rulesLoaded = raw.get("rulesLoaded")?.asBoolean ?: true
-        val ruleCount = raw.get("ruleCount")?.asInt ?: 0
-        val filesScanned = raw.get("filesScanned")?.asInt ?: 0
-        val err = raw.str("error")
-        val localInfo = JsonObject().apply {
-            addProperty("scanning", scanning)
-            addProperty("rulesLoaded", rulesLoaded)
-            addProperty("ruleCount", ruleCount)
-            addProperty("filesScanned", filesScanned)
-            addProperty("engine", "fouine")
-        }
-        return JsonObject().apply {
-            addProperty("root", root)
-            addProperty("mode", "local")
-            addProperty("state", if (err.isNotEmpty()) "error" else "ready")
-            if (err.isNotEmpty()) addProperty("message", err)
-            add("counts", counts)
-            add("local", localInfo)
-        }
     }
 
     private fun filterAndSortStatuses(list: List<JsonObject>): List<JsonObject> {
@@ -359,6 +452,8 @@ class HibouProjectService(private val project: Project) : Disposable {
     fun restart() {
         protocolChecked = false
         serverRequests = emptySet()
+        manualDirty = false
+        rescanning = false
         activeMode = HibouSettings.get().effectiveMode()
         val manager = LanguageServerManager.getInstance(project)
         manager.stop(SERVER_ID)
@@ -495,6 +590,183 @@ internal fun isEphemeralWorktreePath(path: String): Boolean {
 
 internal fun isRawUuid(value: String): Boolean =
     Regex("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$").matches(value.trim())
+
+internal fun formatScanMs(ms: Long?): String {
+    if (ms == null || ms < 0) return ""
+    return if (ms < 1000) "$ms ms" else "%.1f s".format(Locale.ROOT, ms / 1000.0)
+}
+
+internal fun normalizeFouineStatus(raw: JsonObject, fallbackRoot: String = ""): JsonObject {
+    val root = raw.str("root").ifEmpty { raw.str("workspaceRoot").ifEmpty { fallbackRoot } }
+    val counts = raw.obj("counts") ?: JsonObject()
+    val rawState = raw.str("state")
+    val scanning = raw.get("scanning")?.takeIf { it.isJsonPrimitive }?.asBoolean == true ||
+        rawState == "starting" ||
+        rawState == "indexing"
+    val rulesLoaded = raw.get("rulesLoaded")?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isBoolean }?.asBoolean ?: true
+    val version = raw.str("engineVersion").ifEmpty { raw.str("version") }
+    val ruleCount = raw.get("ruleCount")?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isNumber }?.asInt ?: 0
+    val indexedFiles = raw.get("indexedFiles")?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isNumber }?.asInt
+        ?: raw.get("filesScanned")?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isNumber }?.asInt
+        ?: 0
+    val lastScanMs = raw.get("lastScanMs")?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isNumber }?.asLong
+    val msg = raw.str("message").ifEmpty { raw.str("error") }
+    val isError = rawState == "error" || raw.str("error").isNotEmpty()
+    val localInfo = JsonObject().apply {
+        addProperty("state", rawState.ifEmpty { if (isError) "error" else if (scanning) "starting" else "ready" })
+        addProperty("scanning", scanning)
+        addProperty("rulesLoaded", rulesLoaded)
+        if (version.isNotEmpty()) addProperty("version", version)
+        addProperty("ruleCount", ruleCount)
+        addProperty("indexedFiles", indexedFiles)
+        addProperty("filesScanned", indexedFiles)
+        if (lastScanMs != null) addProperty("lastScanMs", lastScanMs)
+        if (msg.isNotEmpty()) addProperty("message", msg)
+        addProperty("engine", "fouine")
+    }
+    return JsonObject().apply {
+        addProperty("root", root)
+        addProperty("mode", "local")
+        addProperty("state", if (isError) "error" else "ready")
+        if (msg.isNotEmpty()) addProperty("message", msg)
+        add("counts", counts)
+        add("local", localInfo)
+    }
+}
+
+internal fun localMetaLabel(st: JsonObject?): String {
+    val local = st?.obj("local") ?: return ""
+    val parts = mutableListOf<String>()
+    val version = local.str("version")
+    parts += "Fouine" + version.takeIf { it.isNotEmpty() }?.let { " v$it" }.orEmpty()
+    val ruleCount = local.get("ruleCount")?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isNumber }?.asInt ?: 0
+    if (ruleCount > 0) parts += "$ruleCount rules"
+    val filesEl = local.get("indexedFiles") ?: local.get("filesScanned")
+    val files = filesEl?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isNumber }?.asInt
+    if (files != null) parts += "%,d files".format(Locale.ROOT, files)
+    val lastScanMs = local.get("lastScanMs")?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isNumber }?.asLong
+    val timing = formatScanMs(lastScanMs)
+    if (timing.isNotEmpty()) parts += timing
+    return parts.joinToString(" · ")
+}
+
+/** Filters LSP document-sync notifications when Manual rescan mode is active. */
+internal class ManualModeGatingOutputStream(
+    private val delegate: OutputStream,
+    private val isManual: () -> Boolean,
+    private val onManualDirty: () -> Unit,
+) : OutputStream() {
+    private val buf = ByteArrayOutputStream()
+
+    @Synchronized
+    override fun write(b: Int) {
+        buf.write(b)
+        drainFrames()
+    }
+
+    @Synchronized
+    override fun write(b: ByteArray, off: Int, len: Int) {
+        if (off < 0 || len < 0 || off > b.size - len) {
+            throw IndexOutOfBoundsException()
+        }
+        if (len == 0) return
+        buf.write(b, off, len)
+        drainFrames()
+    }
+
+    @Synchronized
+    override fun flush() {
+        delegate.flush()
+    }
+
+    @Synchronized
+    override fun close() {
+        delegate.close()
+    }
+
+    private fun drainFrames() {
+        while (true) {
+            val bytes = buf.toByteArray()
+            if (bytes.isEmpty()) return
+            val sepIdx = findHeaderSeparator(bytes)
+            if (sepIdx < 0) {
+                if (bytes.size > 16384) {
+                    delegate.write(bytes)
+                    delegate.flush()
+                    buf.reset()
+                }
+                return
+            }
+            val header = String(bytes, 0, sepIdx, StandardCharsets.US_ASCII)
+            val contentLength = parseContentLength(header)
+            if (contentLength == null || contentLength < 0) {
+                delegate.write(bytes)
+                delegate.flush()
+                buf.reset()
+                return
+            }
+            val bodyStart = sepIdx + 4
+            val frameEnd = bodyStart + contentLength
+            if (bytes.size < frameEnd) return
+            val body = String(bytes, bodyStart, contentLength, StandardCharsets.UTF_8)
+            buf.reset()
+            if (bytes.size > frameEnd) {
+                buf.write(bytes, frameEnd, bytes.size - frameEnd)
+            }
+            if (isManual()) {
+                val obj = runCatching { JsonParser.parseString(body).asJsonObject }.getOrNull()
+                if (obj != null && !obj.has("id")) {
+                    val method = obj.str("method")
+                    if (method in GATED_MANUAL_METHODS) {
+                        if (method in DIRTY_MANUAL_METHODS) {
+                            runCatching { onManualDirty() }
+                        }
+                        continue
+                    }
+                }
+            }
+            delegate.write(bytes, 0, frameEnd)
+            delegate.flush()
+        }
+    }
+
+    private fun findHeaderSeparator(bytes: ByteArray): Int {
+        for (i in 0..bytes.size - 4) {
+            if (bytes[i] == 0x0D.toByte() &&
+                bytes[i + 1] == 0x0A.toByte() &&
+                bytes[i + 2] == 0x0D.toByte() &&
+                bytes[i + 3] == 0x0A.toByte()
+            ) {
+                return i
+            }
+        }
+        return -1
+    }
+
+    private fun parseContentLength(header: String): Int? {
+        for (line in header.split("\r\n", "\n")) {
+            val colon = line.indexOf(':')
+            if (colon > 0 && line.substring(0, colon).trim().equals("Content-Length", ignoreCase = true)) {
+                return line.substring(colon + 1).trim().toIntOrNull()
+            }
+        }
+        return null
+    }
+
+    companion object {
+        private val GATED_MANUAL_METHODS = setOf(
+            "textDocument/didOpen",
+            "textDocument/didChange",
+            "textDocument/didSave",
+            "textDocument/didClose",
+            "workspace/didChangeWatchedFiles",
+        )
+        private val DIRTY_MANUAL_METHODS = setOf(
+            "textDocument/didChange",
+            "textDocument/didSave",
+        )
+    }
+}
 
 internal fun formatCompactCount(n: Int): String = when {
     n >= 10_000 -> "${Math.round(n / 1000.0)}k"

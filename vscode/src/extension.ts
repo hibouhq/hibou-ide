@@ -4,7 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { promisify } from "node:util";
 import * as vscode from "vscode";
-import { LanguageClient, LanguageClientOptions, ResponseError, ServerOptions, State, WorkspaceEdit } from "vscode-languageclient/node";
+import { LanguageClient, LanguageClientOptions, Middleware, ResponseError, ServerOptions, State, WorkspaceEdit } from "vscode-languageclient/node";
 import { FouineSetupNeededError, resolveBinary, resolveFouineBinary, userLevelSetting, userLevelStringSetting } from "./binary";
 
 const execFileAsync = promisify(execFile);
@@ -60,6 +60,8 @@ class Extension {
   /** hibou/* or fouine/* requests the running server advertised at initialize. */
   private serverRequests = new Set<string>();
   private gitSubs: vscode.Disposable[] = [];
+  private manualDirty = false;
+  private rescanning = false;
 
   constructor(private readonly context: vscode.ExtensionContext) {
     this.log = vscode.window.createOutputChannel("hibou", { log: true });
@@ -72,6 +74,9 @@ class Extension {
       (request) => this.serverRequests.has(request),
       () => this.statuses,
       () => this.mode,
+      () => this.rescanMode(),
+      () => this.manualDirty,
+      () => this.rescanning,
     );
     this.coverage = new CoverageGutter(() => this.client, () => this.mode);
     this.dependencyPatches = new DependencyPatchReview(context.extensionUri);
@@ -88,6 +93,7 @@ class Extension {
     cmd("hibou.signOut", () => this.signOut());
     cmd("hibou.setServer", () => this.setServer());
     cmd("hibou.refresh", () => this.refresh());
+    cmd("hibou.toggleRescanMode", () => this.toggleRescanMode());
     cmd("hibou.openRepo", () => this.openRepo());
     cmd("hibou.toggleCoverage", () => this.toggleCoverage());
     cmd("hibou.showMenu", () => this.showMenu());
@@ -138,6 +144,16 @@ class Extension {
           void this.restart();
         } else if (e.affectsConfiguration("hibou.coverage.enabled")) {
           this.coverage.refreshAll();
+        } else if (e.affectsConfiguration("hibou.rescanMode")) {
+          if (this.rescanMode() === "auto") {
+            this.manualDirty = false;
+          }
+          this.renderStatus();
+          this.panel.post();
+          if (this.rescanMode() === "auto" && this.client) {
+            this.syncOpenDocuments();
+            void this.refresh();
+          }
         }
       }),
     );
@@ -158,6 +174,7 @@ class Extension {
     this.mode = resolved.mode;
     this.server = resolved.server;
     this.serverRequests.clear();
+    this.manualDirty = false;
 
     if (this.mode === "unset") {
       this.setStatuses([{ root: "", mode: "unset", state: "unset", message: "Connect to a Hibou server or scan locally with Fouine." }]);
@@ -199,10 +216,22 @@ class Extension {
       return;
     }
 
-    const serverOptions: ServerOptions = { command: binary, args: ["lsp", "--stdio"], options: { env: process.env } };
+    const args = ["lsp", "--stdio"];
+    if (this.context.globalStorageUri.fsPath) {
+      args.push("--cache-dir", path.join(this.context.globalStorageUri.fsPath, "fouine-cache"));
+    }
+    const includeWorktrees = vscode.workspace.getConfiguration("hibou").get<boolean>("includeWorktrees") === true;
+    if (!includeWorktrees) {
+      for (const pat of [".claude/worktrees/**", ".worktrees/**", ".kilo/worktrees/**", ".cursor/worktrees/**"]) {
+        args.push("--exclude", pat);
+      }
+    }
+
+    const serverOptions: ServerOptions = { command: binary, args, options: { env: process.env } };
     const clientOptions: LanguageClientOptions = {
       documentSelector: [{ scheme: "file" }],
       outputChannel: this.log,
+      middleware: this.lspMiddleware(),
       initializationOptions: {
         mode: "local",
         clientId: "hibou-vscode",
@@ -210,6 +239,7 @@ class Extension {
     };
     const client = new LanguageClient("hibou-fouine", "hibou (Fouine)", serverOptions, clientOptions);
     this.client = client;
+    this.setStatuses([{ root: wsRoot, mode: "local", state: "ready", isPrimary: true, local: { state: "starting", engine: "fouine" } }]);
     client.onDidChangeState((e) => {
       if (e.newState === State.Stopped && this.client === client) {
         this.setStatuses([{
@@ -243,6 +273,7 @@ class Extension {
     }
     client.onNotification("fouine/statusChanged", (lst: LocalLspStatus) => {
       this.setStatuses([mapLocalStatus(lst, wsRoot)]);
+      this.panel.refresh();
     });
     try {
       const lst = await client.sendRequest<LocalLspStatus>("fouine/status");
@@ -293,6 +324,7 @@ class Extension {
     const clientOptions: LanguageClientOptions = {
       documentSelector: [{ scheme: "file" }],
       outputChannel: this.log,
+      middleware: this.lspMiddleware(),
       initializationOptions: {
         server: this.server,
         clientId: "hibou-vscode",
@@ -558,20 +590,80 @@ class Extension {
     return true;
   }
 
+  private rescanMode(): "auto" | "manual" {
+    return vscode.workspace.getConfiguration("hibou").get<string>("rescanMode") === "manual" ? "manual" : "auto";
+  }
+
+  private async toggleRescanMode(): Promise<void> {
+    const next = this.rescanMode() === "manual" ? "auto" : "manual";
+    await vscode.workspace.getConfiguration("hibou").update("rescanMode", next, vscode.ConfigurationTarget.Global);
+  }
+
+  private markManualDirty(): void {
+    if (this.manualDirty) return;
+    this.manualDirty = true;
+    this.renderStatus();
+  }
+
+  private lspMiddleware(): Middleware {
+    return {
+      didOpen: (doc, next) => (this.rescanMode() === "manual" ? Promise.resolve() : next(doc)),
+      didChange: (e, next) => {
+        if (this.rescanMode() !== "manual") return next(e);
+        if (e.document.uri.scheme === "file" && e.contentChanges.length > 0) {
+          this.markManualDirty();
+        }
+        return Promise.resolve();
+      },
+      didSave: (doc, next) => {
+        if (this.rescanMode() !== "manual") return next(doc);
+        if (doc.uri.scheme === "file") {
+          this.markManualDirty();
+        }
+        return Promise.resolve();
+      },
+      didClose: (doc, next) => (this.rescanMode() === "manual" ? Promise.resolve() : next(doc)),
+    };
+  }
+
+  private syncOpenDocuments(): void {
+    const client = this.client;
+    if (!client || client.state !== State.Running) return;
+    for (const doc of vscode.workspace.textDocuments) {
+      if (doc.uri.scheme !== "file") continue;
+      void client.sendNotification("textDocument/didChange", {
+        textDocument: { uri: doc.uri.toString(), version: doc.version },
+        contentChanges: [{ text: doc.getText() }],
+      });
+    }
+  }
+
   private async refresh(): Promise<void> {
     if (!this.client) return this.restart();
-    if (this.mode === "local") {
-      const wsRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? "";
-      if (this.serverRequests.has("fouine/rescan")) {
-        const lst = await this.client.sendRequest<LocalLspStatus>("fouine/rescan");
-        this.setStatuses([mapLocalStatus(lst, wsRoot)]);
-      } else {
-        await this.restart();
+    this.rescanning = true;
+    this.panel.post();
+    try {
+      if (this.rescanMode() === "manual") {
+        this.syncOpenDocuments();
       }
-      return;
+      if (this.mode === "local") {
+        const wsRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? "";
+        if (this.serverRequests.has("fouine/rescan")) {
+          const lst = await this.client.sendRequest<LocalLspStatus>("fouine/rescan");
+          this.manualDirty = false;
+          this.setStatuses([mapLocalStatus(lst, wsRoot)]);
+        } else {
+          await this.restart();
+        }
+        return;
+      }
+      const list = (await this.client.sendRequest<Status[]>("hibou/refresh")).map((s) => ({ ...s, mode: "connected" as const }));
+      this.manualDirty = false;
+      this.setStatuses(list.length ? sortStatuses(list) : [{ root: "", mode: "connected", state: "noWorkspace", message: "Open a Git repository folder to inspect Hibou findings." }]);
+    } finally {
+      this.rescanning = false;
+      this.panel.post();
     }
-    const list = (await this.client.sendRequest<Status[]>("hibou/refresh")).map((s) => ({ ...s, mode: "connected" as const }));
-    this.setStatuses(list.length ? sortStatuses(list) : [{ root: "", mode: "connected", state: "noWorkspace", message: "Open a Git repository folder to inspect Hibou findings." }]);
   }
 
   private openRepo(): void {
@@ -600,8 +692,14 @@ class Extension {
         { label: "$(shield) Scan Locally", description: "Offline SAST & IaC via Fouine", run: () => this.scanLocally() },
       );
     } else if (this.mode === "local") {
+      const rescanMode = this.rescanMode();
       items.push(
         { label: "$(refresh) Rescan workspace", run: () => this.refresh() },
+        {
+          label: `$(sync) Rescan mode: ${rescanMode === "manual" ? "Manual" : "Auto"}`,
+          description: rescanMode === "manual" ? "Rescan only when triggered · Click to switch to Auto" : "Updates on edits & saves · Click to switch to Manual",
+          run: () => this.toggleRescanMode(),
+        },
         { label: "$(plug) Connect to Hibou", description: "Sync dependencies, secrets & PR gates", run: () => this.connect() },
         { label: "$(file-binary) Set Fouine binary path", run: () => this.setFouinePath() },
       );
@@ -618,8 +716,14 @@ class Extension {
       if (this.serverRequests.has("hibou/remediationPrepare") && this.serverRequests.has("hibou/remediationGenerate") && this.serverRequests.has("hibou/remediationRevise")) {
         items.push({ label: "$(wrench) Prepare batch dependency fixes", run: () => vscode.commands.executeCommand("hibou.prepareDependencyFixes") });
       }
+      const rescanMode = this.rescanMode();
       items.push(
         { label: "$(refresh) Refresh findings", run: () => this.refresh() },
+        {
+          label: `$(sync) Rescan mode: ${rescanMode === "manual" ? "Manual" : "Auto"}`,
+          description: rescanMode === "manual" ? "Rescan only when triggered · Click to switch to Auto" : "Updates on edits & saves · Click to switch to Manual",
+          run: () => this.toggleRescanMode(),
+        },
         { label: `$(graph-line) Coverage gutter: ${covOn ? "On" : "Off"}`, description: "Click to toggle", run: () => this.toggleCoverage() },
         { label: "$(server) Set server URL", description: this.server, run: () => this.setServer() },
         { label: "$(shield) Switch to Local Mode", description: "Offline Fouine analysis only", run: () => this.scanLocally() },

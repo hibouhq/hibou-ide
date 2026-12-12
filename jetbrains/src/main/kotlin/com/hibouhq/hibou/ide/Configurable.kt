@@ -42,6 +42,28 @@ class HibouConfigurable(private val project: Project) : BoundConfigurable("hibou
                     },
                 ).bindItem({ app.mode.orEmpty() }, { app.mode = it.orEmpty() })
             }
+            row("Rescan mode:") {
+                comboBox(
+                    listOf("auto", "manual"),
+                    renderer = object : DefaultListCellRenderer() {
+                        override fun getListCellRendererComponent(
+                            list: JList<*>?,
+                            value: Any?,
+                            index: Int,
+                            isSelected: Boolean,
+                            cellHasFocus: Boolean,
+                        ) = super.getListCellRendererComponent(list, value, index, isSelected, cellHasFocus).apply {
+                            text = when (value) {
+                                "manual" -> "Manual (rescan only when triggered)"
+                                else -> "Auto (update on edits & saves)"
+                            }
+                        }
+                    },
+                ).bindItem(
+                    { if (app.rescanMode == "manual") "manual" else "auto" },
+                    { app.rescanMode = it ?: "auto" },
+                ).comment("In Manual mode, edits mark findings Outdated until you click Rescan.")
+            }
             row {
                 checkBox("Keep local analysis active in Connected Mode").bindSelected(
                     { app.localAnalysisEnabled },
@@ -128,11 +150,13 @@ class HibouConfigurable(private val project: Project) : BoundConfigurable("hibou
         val prevWorktrees = app.includeWorktrees
         val prevPoll = app.pollSeconds
         val prevSuppressed = app.showSuppressed
+        val prevRescanMode = HibouSettings.get().effectiveRescanMode()
         val prevOrg = proj.org.orEmpty()
         val prevRepo = proj.repo.orEmpty()
 
         super.apply()
 
+        val rescanModeChanged = prevRescanMode != HibouSettings.get().effectiveRescanMode()
         val restartNeeded =
             prevMode != app.mode.orEmpty() ||
                 prevServer != app.server.orEmpty() ||
@@ -150,6 +174,9 @@ class HibouConfigurable(private val project: Project) : BoundConfigurable("hibou
             if (restartNeeded) {
                 HibouProjectService.get(p).restart()
             } else {
+                if (rescanModeChanged) {
+                    HibouProjectService.get(p).onRescanModeChanged()
+                }
                 HibouCoverage.refreshAll(p)
             }
         }

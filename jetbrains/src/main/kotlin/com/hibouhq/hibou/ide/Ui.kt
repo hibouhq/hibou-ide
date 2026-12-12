@@ -57,11 +57,13 @@ import java.awt.Rectangle
 import java.awt.event.MouseAdapter
 import java.awt.event.MouseEvent
 import javax.swing.BoxLayout
+import javax.swing.ButtonGroup
 import javax.swing.DefaultComboBoxModel
 import javax.swing.DefaultListModel
 import javax.swing.JButton
 import javax.swing.JList
 import javax.swing.JPanel
+import javax.swing.JToggleButton
 import javax.swing.ListSelectionModel
 import javax.swing.SwingConstants
 import javax.swing.Timer
@@ -187,14 +189,12 @@ class HibouStatusWidget(private val project: Project) : StatusBarWidget, StatusB
     override fun getText(): String = statusText(current())
     override fun getAlignment(): Float = 0f
     override fun getTooltipText(): String = current()?.let { st ->
+        val svc = HibouProjectService.get(project)
         listOfNotNull(
             st.str("message").takeIf { it.isNotEmpty() },
             st.obj("repo")?.let { "Repository: ${it.str("org")}/${it.str("repo")}" },
-            st.obj("local")?.let {
-                val rules = it.get("ruleCount")?.asInt ?: 0
-                val files = it.get("filesScanned")?.asInt ?: 0
-                "Local engine (Fouine): $rules rules across $files files"
-            },
+            localMetaLabel(st).takeIf { it.isNotEmpty() },
+            if (svc.rescanMode() == "manual" && svc.manualDirty) "Manual mode: files changed since last scan (rescan needed)" else null,
             st.obj("snapshot")?.let {
                 if (it.get("atHead")?.asBoolean == true) "Scan of this commit"
                 else "Scan of ancestor ${it.str("commit").take(8)} on ${it.str("ref")}"
@@ -268,6 +268,7 @@ class HibouToolWindowFactory : ToolWindowFactory, DumbAware {
         var remoteFindings: List<JsonObject> = emptyList()
         var teamUserPresets: List<PresetItem> = emptyList()
         var currentPresetQuery: JsonObject = JsonObject()
+        var renderedStatusVersion = -1L
 
         val bannerPanel = JPanel(BorderLayout(8, 0)).apply {
             border = JBUI.Borders.empty(6, 10)
@@ -284,9 +285,30 @@ class HibouToolWindowFactory : ToolWindowFactory, DumbAware {
             maximumSize = Dimension(260, 28)
         }
         val summaryLabel = JBLabel("hibou")
-        val refreshBtn = JButton(AllIcons.Actions.Refresh).apply {
-            toolTipText = "Refresh / Rescan"
+        val metaLabel = JBLabel().apply {
+            foreground = JBColor.GRAY
+            font = font.deriveFont((font.size2D - 1f).coerceAtLeast(10f))
+            isVisible = false
         }
+        val autoBtn = JToggleButton("Auto").apply {
+            toolTipText = "Automatically rescan on edits and saves"
+        }
+        val manualBtn = JToggleButton("Manual").apply {
+            toolTipText = "Only rescan when you click Rescan"
+        }
+        ButtonGroup().apply {
+            add(autoBtn)
+            add(manualBtn)
+        }
+        val staleLabel = JBLabel("Outdated", AllIcons.General.Warning, SwingConstants.LEFT).apply {
+            foreground = JBColor(Color(154, 103, 0), Color(224, 175, 74))
+            toolTipText = "Files changed since last scan"
+            isVisible = false
+        }
+        val rescanBtn = JButton("Rescan", AllIcons.Actions.Refresh).apply {
+            toolTipText = "Rescan workspace now"
+        }
+        val rescanBaseFont = rescanBtn.font
 
         val searchField = SearchTextField(false)
         val tabCombo = ComboBox(arrayOf("All", "Critical & High", "Secrets", "Suppressed"))
@@ -619,15 +641,9 @@ class HibouToolWindowFactory : ToolWindowFactory, DumbAware {
             override fun removeUpdate(e: SwingDocumentEvent?) = rebuildList()
             override fun changedUpdate(e: SwingDocumentEvent?) = rebuildList()
         })
-        refreshBtn.addActionListener {
-            if (service.isLocalMode()) {
-                service.server().thenCompose { it?.fouineRescan() ?: java.util.concurrent.CompletableFuture.completedFuture(null) }
-                    .thenAccept { fetchFindings() }
-            } else {
-                service.server().thenCompose { it?.refresh() ?: java.util.concurrent.CompletableFuture.completedFuture(null) }
-                    .thenAccept { list -> list?.let(service::setStatuses); fetchFindings() }
-            }
-        }
+        autoBtn.addActionListener { service.setRescanMode("auto") }
+        manualBtn.addActionListener { service.setRescanMode("manual") }
+        rescanBtn.addActionListener { service.rescan() }
         list.addListSelectionListener {
             if (!it.valueIsAdjusting) {
                 updateDetail(list.selectedValue?.finding)
@@ -639,14 +655,24 @@ class HibouToolWindowFactory : ToolWindowFactory, DumbAware {
             }
         })
 
-        val headerRow = JPanel(BorderLayout(8, 4)).apply {
+        val headerRow = JPanel(BorderLayout(8, 2)).apply {
             border = JBUI.Borders.empty(4, 8)
             val left = JPanel(FlowLayout(FlowLayout.LEFT, 6, 0)).apply {
                 add(repoCombo)
                 add(summaryLabel)
+                add(metaLabel)
+            }
+            val modeToggle = JPanel(FlowLayout(FlowLayout.LEFT, 0, 0)).apply {
+                add(autoBtn)
+                add(manualBtn)
+            }
+            val right = JPanel(FlowLayout(FlowLayout.RIGHT, 6, 0)).apply {
+                add(modeToggle)
+                add(staleLabel)
+                add(rescanBtn)
             }
             add(left, BorderLayout.CENTER)
-            add(refreshBtn, BorderLayout.EAST)
+            add(right, BorderLayout.EAST)
         }
         val filterRow = JPanel(FlowLayout(FlowLayout.LEFT, 6, 2)).apply {
             border = JBUI.Borders.empty(0, 6, 4, 6)
@@ -677,6 +703,34 @@ class HibouToolWindowFactory : ToolWindowFactory, DumbAware {
         toolWindow.contentManager.addContent(content)
 
         fun renderStatus() {
+            val isManual = service.rescanMode() == "manual"
+            val isStale = isManual && service.manualDirty
+            val isRescanning = service.rescanning
+            autoBtn.isSelected = !isManual
+            manualBtn.isSelected = isManual
+            staleLabel.isVisible = isStale && !isRescanning
+            if (isRescanning) {
+                rescanBtn.text = "Scanning…"
+                rescanBtn.isEnabled = false
+                rescanBtn.font = rescanBaseFont
+                rescanBtn.toolTipText = "Rescanning workspace…"
+            } else {
+                rescanBtn.text = "Rescan"
+                rescanBtn.isEnabled = true
+                rescanBtn.font = if (isStale) rescanBaseFont.deriveFont(Font.BOLD) else rescanBaseFont
+                rescanBtn.toolTipText = when {
+                    isStale -> "Files changed while in Manual mode. Click to rescan now."
+                    service.isLocalMode() -> "Rescan workspace now"
+                    else -> "Refresh findings & rescan"
+                }
+            }
+
+            val currentVersion = service.statusVersion
+            if (renderedStatusVersion == currentVersion) {
+                return
+            }
+            renderedStatusVersion = currentVersion
+
             val allStatuses = service.statuses
             val primary = allStatuses.firstOrNull()
             val mode = service.activeMode
@@ -763,6 +817,9 @@ class HibouToolWindowFactory : ToolWindowFactory, DumbAware {
             }
 
             summaryLabel.text = statusText(activeStatus)
+            val meta = localMetaLabel(activeStatus)
+            metaLabel.text = meta
+            metaLabel.isVisible = meta.isNotEmpty()
             cards.show(rootPanel, "findings")
             fetchFindings()
             refreshPresetsMenu()

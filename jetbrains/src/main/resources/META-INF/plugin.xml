@@ -51,6 +51,7 @@
             <action id="hibou.SetFouinePath" class="com.hibouhq.hibou.ide.SetFouinePathAction" text="Set Fouine Path…"/>
             <separator/>
             <action id="hibou.Refresh" class="com.hibouhq.hibou.ide.RefreshAction" text="Refresh / Rescan Findings"/>
+            <action id="hibou.ToggleRescanMode" class="com.hibouhq.hibou.ide.ToggleRescanModeAction" text="Toggle Rescan Mode (Auto / Manual)"/>
             <action id="hibou.OpenRepo" class="com.hibouhq.hibou.ide.OpenRepoAction" text="Open Repository in hibou"/>
             <action id="hibou.ToggleCoverage" class="com.hibouhq.hibou.ide.ToggleCoverageAction" text="Toggle Coverage Gutter"/>
             <action id="hibou.ShowLogs" class="com.hibouhq.hibou.ide.ShowLogsAction" text="Show Logs"/>

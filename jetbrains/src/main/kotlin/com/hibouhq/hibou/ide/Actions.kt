@@ -300,17 +300,19 @@ class SetServerAction : HibouAction() {
 class RefreshAction : HibouAction() {
     override fun actionPerformed(e: AnActionEvent) {
         val project = e.project ?: return
-        val service = HibouProjectService.get(project)
-        if (service.isLocalMode()) {
-            service.server()
-                .thenCompose { it?.fouineRescan() ?: CompletableFuture.completedFuture(null) }
-                .thenCompose { service.server().thenCompose { s -> s?.fouineStatus() ?: CompletableFuture.completedFuture(null) } }
-                .thenAccept { st -> st?.let(service::onFouineStatus) }
-        } else {
-            service.server()
-                .thenCompose { it?.refresh() ?: CompletableFuture.completedFuture(null) }
-                .thenAccept { list -> list?.let(service::setStatuses) }
-        }
+        HibouProjectService.get(project).rescan()
+    }
+}
+
+class ToggleRescanModeAction : HibouAction() {
+    override fun update(e: AnActionEvent) {
+        val manual = HibouSettings.get().effectiveRescanMode() == "manual"
+        e.presentation.text = if (manual) "Rescan Mode: Manual (Switch to Auto)" else "Rescan Mode: Auto (Switch to Manual)"
+    }
+
+    override fun actionPerformed(e: AnActionEvent) {
+        val project = e.project ?: return
+        HibouProjectService.get(project).toggleRescanMode()
     }
 }
 
