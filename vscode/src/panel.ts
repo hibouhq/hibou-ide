@@ -1,16 +1,28 @@
 import { randomBytes } from "node:crypto";
 import * as vscode from "vscode";
 import { LanguageClient, State } from "vscode-languageclient/node";
-import { Status } from "./format";
+import type { ExtensionMode } from "./extension";
+import { formatRepoLabels, isRawUuid, Status } from "./format";
 
-/** A row of hibou/findings (PROTOCOL.md). */
+export interface CodeFlowHop {
+  uri: string;
+  path: string;
+  line: number;
+  column?: number;
+  message: string;
+}
+
+/** A row of hibou/findings or fouine/findings (PROTOCOL.md). */
 export interface PanelFinding {
   fingerprint: string;
+  matchBasedId?: string;
   title: string;
   severity: string;
   status: string;
   accepted: boolean;
   type: string;
+  category?: "sast" | "iac" | "dependency" | "secret";
+  origin?: "server" | "local" | "merged";
   rule?: string;
   scanner?: string;
   component?: string;
@@ -19,54 +31,74 @@ export interface PanelFinding {
   advisoryId?: string;
   path?: string;
   uri?: string;
+  root?: string;
   range: { start: { line: number; character: number }; end: { line: number; character: number } };
   edited?: boolean;
   kev?: boolean;
   presence?: string;
   history?: boolean;
   commit?: string;
+  cvss?: number;
+  cvssVersion?: string;
+  epss?: number;
+  epssPercentile?: number;
   cwes?: { id: number; name: string }[];
+  codeFlow?: CodeFlowHop[];
   webUrl: string;
 }
 
-interface Preset {
+export interface PresetItem {
   id: string;
   name: string;
   query: string;
+  scope: "builtin" | "org" | "user" | "local";
+  editable: boolean;
 }
 
 /** View options the user changes in the panel; kept per workspace. */
 interface ViewState {
-  tab: "code" | "dependencies" | "secrets";
+  tab: "all" | "code" | "iac" | "dependencies" | "secrets";
   groupBy: "file" | "severity" | "rule";
   query: string;
   thisFile: boolean;
   hideUnconfirmed: boolean;
   collapsed: string[];
-  /** Work tree shown; "" follows the active editor's repository, "*" shows
+  /** Work tree shown; "" follows the active/primary repository, "*" shows
    * every repository of the workspace, grouped by repository. */
   root: string;
 }
 
-// Every repository by default, grouped by repository when there are several
-// (nested checkouts); a single repository shows as a plain list.
-const defaultView: ViewState = { tab: "code", groupBy: "file", query: "", thisFile: false, hideUnconfirmed: false, collapsed: [], root: "*" };
-const stateKey = "hibou.panel.v2";
+// Default to active/primary repository instead of "*" to prevent double-counting
+// nested checkouts or worktrees.
+const defaultView: ViewState = { tab: "all", groupBy: "file", query: "", thisFile: false, hideUnconfirmed: false, collapsed: [], root: "" };
+const stateKey = "hibou.panel.v3";
+const localPresetsKey = "hibou.localPresets.v1";
+
+const connectedBuiltins: PresetItem[] = [
+  { id: "builtin:open-risk", name: "Open risk", query: "status:detected", scope: "builtin", editable: false },
+  { id: "builtin:exploited", name: "Exploited open risk", query: "status:detected exploited:true", scope: "builtin", editable: false },
+];
+
+const localBuiltins: PresetItem[] = [
+  { id: "builtin:high-critical", name: "High & Critical", query: "severity:high", scope: "builtin", editable: false },
+  { id: "builtin:iac", name: "IaC issues", query: "category:iac", scope: "builtin", editable: false },
+];
 
 type FromWebview =
   | { type: "ready" }
-  | { type: "open"; uri: string; line: number }
+  | { type: "open"; uri: string; line: number; column?: number }
   | { type: "openWeb"; url: string }
   | { type: "setView"; patch: Partial<ViewState> }
   | { type: "refresh" }
   | { type: "command"; command: string }
   | { type: "cweSets" }
-  | { type: "cweSearch"; id: number; query: string; roots?: boolean };
+  | { type: "cweSearch"; id: number; query: string; roots?: boolean }
+  | { type: "savePreset"; query: string }
+  | { type: "deletePreset"; id: string; name: string; scope: "org" | "user" | "local" };
 
 /**
- * The hibou side panel: overview (repository, scan, gate, severities), tabs,
- * the web UI's filter language and presets, and grouped findings. Filtering
- * by query runs on the server; tabs, grouping and toggles run in the view.
+ * The hibou side panel: welcome onboarding, calm local fallback banner,
+ * overview, multi-tier filter presets, and grouped findings.
  */
 export class FindingsPanel implements vscode.WebviewViewProvider, vscode.Disposable {
   static readonly viewType = "hibou.findings";
@@ -77,12 +109,16 @@ export class FindingsPanel implements vscode.WebviewViewProvider, vscode.Disposa
   /** Every finding, unfiltered: tab counts and "in this view" completion. */
   private all: PanelFinding[] = [];
   private error = "";
-  private presets: Preset[] = [];
+  private serverPresets: PresetItem[] = [];
+  private canWriteUser = false;
+  private canWriteOrg = false;
   private presetsError = "";
   private loading = false;
+  private reloadQueued = false;
   /** Root the current findings were fetched for. */
   private loadedRoot = "";
   private timer: NodeJS.Timeout | undefined;
+  private timerDueAt = 0;
   private readonly subs: vscode.Disposable[] = [];
 
   constructor(
@@ -91,6 +127,7 @@ export class FindingsPanel implements vscode.WebviewViewProvider, vscode.Disposa
     private readonly status: () => Status | undefined,
     private readonly supports: (request: string) => boolean,
     private readonly statuses: () => Status[],
+    private readonly mode: () => ExtensionMode,
   ) {
     this.state = { ...defaultView, ...context.workspaceState.get<Partial<ViewState>>(stateKey, {}) };
     this.subs.push(
@@ -112,36 +149,76 @@ export class FindingsPanel implements vscode.WebviewViewProvider, vscode.Disposa
     view.onDidChangeVisibility(() => view.visible && this.refresh(0), undefined, this.subs);
   }
 
-  /** Re-fetches findings (and presets) after delay ms; coalesces calls. */
+  /** Re-fetches findings (and presets) after delay ms; preserves an earlier pending refresh. */
   refresh(delay = 300): void {
+    const due = Date.now() + delay;
+    if (this.timer && this.timerDueAt <= due) return;
     clearTimeout(this.timer);
-    this.timer = setTimeout(() => void this.load(), delay);
+    this.timerDueAt = due;
+    this.timer = setTimeout(() => {
+      this.timer = undefined;
+      this.timerDueAt = 0;
+      void this.load();
+    }, delay);
   }
 
-  /** The repository shown: the one chosen in the panel, else the active
-   * editor's. A workspace can hold several (nested checkouts). */
+  private localPresets(): PresetItem[] {
+    const saved = this.context.globalState.get<{ id: string; name: string; query: string }[]>(localPresetsKey, []);
+    return saved.map((p) => ({ ...p, scope: "local" as const, editable: true }));
+  }
+
+  private allPresets(): PresetItem[] {
+    const builtins = this.mode() === "local" ? localBuiltins : connectedBuiltins;
+    return [...builtins, ...this.serverPresets, ...this.localPresets()];
+  }
+
+  private isDisplayable(s: Status): boolean {
+    return s.state === "ready" || s.local?.state === "ready";
+  }
+
+  /** The repository shown: the one chosen in the panel, else the active/primary editor's. */
   private current(): Status | undefined {
+    const all = this.statuses();
     if (this.state.root && this.state.root !== "*") {
-      const chosen = this.statuses().find((s) => s.root === this.state.root);
+      const chosen = all.find((s) => s.root === this.state.root);
       if (chosen) return chosen;
+    }
+    if (this.state.root === "*") {
+      const ready = all.find((s) => this.isDisplayable(s));
+      if (ready) return ready;
     }
     return this.status();
   }
 
   /** Re-renders without fetching (status or active editor changed). */
   post(): void {
+    const statuses = this.statuses();
     const status = this.current();
-    const repos = this.statuses()
+    const labels = formatRepoLabels(statuses);
+    const repos = statuses
       .filter((s) => s.root)
-      .map((s) => ({ root: s.root, label: s.repo ? `${s.repo.org}/${s.repo.repo}` : s.root.split(/[\\/]/).pop() || s.root, state: s.state }));
+      .map((s) => {
+        const meta = labels.get(s.root);
+        return {
+          root: s.root,
+          label: meta?.label ?? (s.repo ? `${s.repo.org}/${s.repo.repo}` : s.root.split(/[\\/]/).pop() || s.root),
+          detail: meta?.detail ?? s.root,
+          badge: meta?.badge,
+          state: s.state,
+          localReady: s.local?.state === "ready",
+        };
+      });
     void this.view?.webview.postMessage({
       type: "update",
+      mode: this.mode(),
       state: this.state,
       status,
       findings: this.findings,
       all: this.all,
       error: this.error,
-      presets: this.presets,
+      presets: this.allPresets(),
+      canWriteUser: this.canWriteUser,
+      canWriteOrg: this.canWriteOrg,
       presetsError: this.presetsError,
       repos,
       followsEditor: !this.state.root,
@@ -154,42 +231,96 @@ export class FindingsPanel implements vscode.WebviewViewProvider, vscode.Disposa
   private async load(): Promise<void> {
     const client = this.client();
     if (!this.view?.visible) return;
-    if (!client || client.state !== State.Running) {
+    const mode = this.mode();
+    if (mode === "unset" || !client || client.state !== State.Running) {
       this.findings = [];
+      this.all = [];
+      this.error = "";
       this.post();
+      return;
+    }
+
+    if (this.loading) {
+      this.reloadQueued = true;
       return;
     }
     this.loading = true;
     this.post();
-    // "*": every repository (the language server's list is unscoped).
-    const root = this.state.root === "*" ? "" : (this.current()?.root ?? "");
-    this.loadedRoot = this.state.root === "*" ? "*" : root;
+
     try {
-      const all = await client.sendRequest<{ findings: PanelFinding[] }>("hibou/findings", { root });
-      this.all = all.findings ?? [];
-      if (this.state.query) {
-        const res = await client.sendRequest<{ findings: PanelFinding[]; error?: string }>("hibou/findings", { root, query: this.state.query });
-        this.findings = res.findings ?? [];
-        this.error = res.error ?? "";
-      } else {
-        this.findings = this.all;
-        this.error = "";
+      if (mode === "local") {
+        try {
+          const all = await client.sendRequest<{ findings: PanelFinding[] }>("fouine/findings", {});
+          this.all = sanitizeFindings(all.findings ?? []);
+          if (this.state.query) {
+            const res = await client.sendRequest<{ findings: PanelFinding[]; error?: string }>("fouine/findings", { query: this.state.query });
+            this.findings = sanitizeFindings(res.findings ?? []);
+            this.error = res.error ?? "";
+          } else {
+            this.findings = this.all;
+            this.error = "";
+          }
+        } catch (err) {
+          this.findings = [];
+          this.error = err instanceof Error ? err.message : String(err);
+        }
+        this.serverPresets = [];
+        this.canWriteUser = false;
+        this.canWriteOrg = false;
+        this.presetsError = "";
+        return;
       }
-    } catch (err) {
-      this.findings = [];
-      this.error = err instanceof Error ? err.message : String(err);
-    }
-    if (this.supports("hibou/presets")) {
+
+      // "*": every repository (the language server's list is unscoped).
+      const root = this.state.root === "*" ? "" : (this.current()?.root ?? "");
+      this.loadedRoot = this.state.root === "*" ? "*" : root;
       try {
-        const res = await client.sendRequest<{ presets: Preset[]; error?: string }>("hibou/presets");
-        this.presets = res.presets ?? [];
-        this.presetsError = res.error ?? "";
-      } catch {
-        this.presets = [];
+        const all = await client.sendRequest<{ findings: PanelFinding[] }>("hibou/findings", { root });
+        this.all = sanitizeFindings(all.findings ?? []);
+        if (this.state.query) {
+          const res = await client.sendRequest<{ findings: PanelFinding[]; error?: string }>("hibou/findings", { root, query: this.state.query });
+          this.findings = sanitizeFindings(res.findings ?? []);
+          this.error = res.error ?? "";
+        } else {
+          this.findings = this.all;
+          this.error = "";
+        }
+      } catch (err) {
+        this.findings = [];
+        this.error = err instanceof Error ? err.message : String(err);
+      }
+      if (this.supports("hibou/presets")) {
+        try {
+          const res = await client.sendRequest<{
+            presets: { id: string; name: string; query: string; scope?: "user" | "org"; editable?: boolean }[];
+            canWriteUser?: boolean;
+            canWriteOrg?: boolean;
+            error?: string;
+          }>("hibou/presets", root ? { root } : undefined);
+          this.serverPresets = (res.presets ?? []).map((p) => ({
+            id: p.id,
+            name: p.name,
+            query: p.query,
+            scope: p.scope ?? "user",
+            editable: p.editable ?? (p.scope ?? "user") === "user",
+          }));
+          this.canWriteUser = res.canWriteUser ?? this.supports("hibou/presetSave");
+          this.canWriteOrg = res.canWriteOrg ?? false;
+          this.presetsError = res.error ?? "";
+        } catch {
+          this.serverPresets = [];
+          this.canWriteUser = false;
+          this.canWriteOrg = false;
+        }
+      }
+    } finally {
+      this.loading = false;
+      this.post();
+      if (this.reloadQueued) {
+        this.reloadQueued = false;
+        void this.load();
       }
     }
-    this.loading = false;
-    this.post();
   }
 
   private async onMessage(msg: FromWebview): Promise<void> {
@@ -199,7 +330,7 @@ export class FindingsPanel implements vscode.WebviewViewProvider, vscode.Disposa
         this.refresh(0);
         return;
       case "open": {
-        const pos = new vscode.Position(msg.line, 0);
+        const pos = new vscode.Position(msg.line, msg.column ?? 0);
         await vscode.window.showTextDocument(vscode.Uri.parse(msg.uri), { selection: new vscode.Range(pos, pos), preview: true });
         return;
       }
@@ -223,7 +354,7 @@ export class FindingsPanel implements vscode.WebviewViewProvider, vscode.Disposa
       case "cweSearch": {
         const client = this.client();
         const request = msg.type === "cweSets" ? "hibou/cweSets" : "hibou/cweSearch";
-        if (!client || client.state !== State.Running || !this.supports(request)) return;
+        if (this.mode() !== "connected" || !client || client.state !== State.Running || !this.supports(request)) return;
         try {
           const data = await client.sendRequest(request, msg.type === "cweSearch" ? { query: msg.query, roots: msg.roots } : undefined);
           void this.view?.webview.postMessage({ type: "cwe", kind: msg.type, id: msg.type === "cweSearch" ? msg.id : 0, query: msg.type === "cweSearch" ? msg.query : "", data });
@@ -232,11 +363,110 @@ export class FindingsPanel implements vscode.WebviewViewProvider, vscode.Disposa
         }
         return;
       }
+      case "savePreset":
+        await this.handleSavePreset(msg.query);
+        return;
+      case "deletePreset":
+        await this.handleDeletePreset(msg);
+        return;
       case "command":
-        if (["hibou.signIn", "hibou.setServer", "hibou.openRepo", "hibou.checkStagedSecrets"].includes(msg.command)) {
+        if (
+          [
+            "hibou.connect",
+            "hibou.scanLocally",
+            "hibou.setFouinePath",
+            "hibou.showLogs",
+            "hibou.signIn",
+            "hibou.setServer",
+            "hibou.openRepo",
+            "hibou.restart",
+            "hibou.refresh",
+            "workbench.action.files.openFolder",
+          ].includes(msg.command)
+        ) {
           await vscode.commands.executeCommand(msg.command);
         }
         return;
+    }
+  }
+
+  private async handleSavePreset(query: string): Promise<void> {
+    const trimmed = query.trim();
+    if (!trimmed) return;
+    const name = (
+      await vscode.window.showInputBox({
+        title: "Save filter preset",
+        prompt: `Query: ${trimmed}`,
+        placeHolder: "Critical dependencies",
+        ignoreFocusOut: true,
+        validateInput: (v) => (v.trim() ? undefined : "Enter a preset name."),
+      })
+    )?.trim();
+    if (!name) return;
+
+    let scope: "user" | "org" | "local" = this.mode() === "connected" && this.supports("hibou/presetSave") && this.canWriteUser ? "user" : "local";
+    if (this.mode() === "connected" && this.supports("hibou/presetSave") && this.canWriteOrg) {
+      const choice = await vscode.window.showQuickPick(
+        [
+          { label: "Mine (personal)", description: "Visible only to you across web UI & IDEs", scope: "user" as const },
+          { label: "Team (shared with org)", description: "Visible to everyone in the repository org", scope: "org" as const },
+        ],
+        { title: `Save "${name}" to…` },
+      );
+      if (!choice) return;
+      scope = choice.scope;
+    }
+
+    if (scope === "local") {
+      const list = this.localPresets();
+      const existing = list.find((p) => p.name.toLowerCase() === name.toLowerCase());
+      if (existing) {
+        const replace = await vscode.window.showWarningMessage(`Local preset "${name}" already exists. Replace its query?`, { modal: true }, "Replace");
+        if (replace !== "Replace") return;
+      }
+      const next = list.filter((p) => p.name.toLowerCase() !== name.toLowerCase()).map(({ id, name: n, query: q }) => ({ id, name: n, query: q }));
+      next.push({ id: existing?.id ?? `local:${Date.now()}`, name, query: trimmed });
+      await this.context.globalState.update(localPresetsKey, next);
+      this.post();
+      return;
+    }
+
+    const existing = this.serverPresets.find((p) => p.scope === scope && p.name.toLowerCase() === name.toLowerCase());
+    if (existing) {
+      const replace = await vscode.window.showWarningMessage(`Preset "${name}" already exists in ${scope === "org" ? "Team" : "Mine"}. Replace its query?`, { modal: true }, "Replace");
+      if (replace !== "Replace") return;
+    }
+    const client = this.client();
+    if (!client) return;
+    try {
+      const root = this.state.root === "*" ? (this.current()?.root ?? "") : this.state.root;
+      await client.sendRequest("hibou/presetSave", { name, query: trimmed, scope, root: root || undefined, replaceId: existing?.id });
+      this.refresh(0);
+    } catch (err) {
+      void vscode.window.showErrorMessage(`hibou: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  private async handleDeletePreset(msg: { id: string; name: string; scope: "org" | "user" | "local" }): Promise<void> {
+    const detail = msg.scope === "org" ? "Removes this Team preset for everyone in the organization." : undefined;
+    const ok = await vscode.window.showWarningMessage(`Delete preset "${msg.name}"?`, { modal: true, detail }, "Delete");
+    if (ok !== "Delete") return;
+
+    if (msg.scope === "local") {
+      const next = this.localPresets().filter((p) => p.id !== msg.id).map(({ id, name, query }) => ({ id, name, query }));
+      await this.context.globalState.update(localPresetsKey, next);
+      this.post();
+      return;
+    }
+
+    const client = this.client();
+    if (!client || !this.supports("hibou/presetDelete")) return;
+    try {
+      const root = this.state.root === "*" ? (this.current()?.root ?? "") : this.state.root;
+      await client.sendRequest("hibou/presetDelete", { id: msg.id, scope: msg.scope, root: root || undefined });
+      this.refresh(0);
+    } catch (err) {
+      void vscode.window.showErrorMessage(`hibou: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 
@@ -261,6 +491,12 @@ export class FindingsPanel implements vscode.WebviewViewProvider, vscode.Disposa
 
   dispose(): void {
     clearTimeout(this.timer);
+    this.timer = undefined;
+    this.timerDueAt = 0;
     for (const s of this.subs) s.dispose();
   }
+}
+
+function sanitizeFindings(list: PanelFinding[]): PanelFinding[] {
+  return list.map((f) => (isRawUuid(f.advisoryId) ? { ...f, advisoryId: undefined } : f));
 }

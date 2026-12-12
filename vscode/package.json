@@ -48,6 +48,17 @@
     "configuration": {
       "title": "hibou",
       "properties": {
+        "hibou.mode": {
+          "type": "string",
+          "enum": [
+            "",
+            "local",
+            "connected"
+          ],
+          "default": "",
+          "markdownDescription": "Extension mode: `local` runs standalone `fouine lsp` offline, `connected` connects to a Hibou server (`hibou lsp`), empty prompts on welcome. User/machine setting only.",
+          "scope": "machine"
+        },
         "hibou.server": {
           "type": "string",
           "default": "",
@@ -59,6 +70,28 @@
           "default": "",
           "markdownDescription": "Path to a `hibou` binary to run as the language server. Empty downloads the binary matching your server's version (checksum-verified).",
           "scope": "machine"
+        },
+        "hibou.fouine.path": {
+          "type": "string",
+          "default": "",
+          "markdownDescription": "Optional path to a `fouine` binary for Local Mode (or supervised Connected Mode). User or remote-machine setting only.",
+          "scope": "machine"
+        },
+        "hibou.fouine.autoDownload": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Allow downloading verified `fouine` GitHub releases in Local Mode when not found in `hibou.fouine.path`, `$PATH`, or cache. Set `false` in air-gapped enterprise environments. Never contacted in Connected Mode. User/machine setting only.",
+          "scope": "machine"
+        },
+        "hibou.localAnalysis.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Keep live local Fouine analysis active in Connected Mode (including when signed out, offline, or on untracked repositories)."
+        },
+        "hibou.includeWorktrees": {
+          "type": "boolean",
+          "default": false,
+          "description": "Include linked git worktrees under nested or agent directories (such as .claude/worktrees/ or .worktrees/)."
         },
         "hibou.org": {
           "type": "string",
@@ -97,6 +130,26 @@
       }
     },
     "commands": [
+      {
+        "command": "hibou.connect",
+        "title": "Connect to Hibou",
+        "category": "hibou"
+      },
+      {
+        "command": "hibou.scanLocally",
+        "title": "Scan Locally",
+        "category": "hibou"
+      },
+      {
+        "command": "hibou.setFouinePath",
+        "title": "Set Fouine Binary Path",
+        "category": "hibou"
+      },
+      {
+        "command": "hibou.showLogs",
+        "title": "Show Output Logs",
+        "category": "hibou"
+      },
       {
         "command": "hibou.signIn",
         "title": "Sign In",
@@ -141,6 +194,16 @@
         "icon": "$(key)"
       },
       {
+        "command": "hibou.prepareDependencyFixes",
+        "title": "Prepare Batch Dependency Fixes",
+        "category": "hibou"
+      },
+      {
+        "command": "hibou.reviewDependencyPatch",
+        "title": "Review and Apply Dependency Patch",
+        "category": "hibou"
+      },
+      {
         "command": "hibou.restart",
         "title": "Restart Language Server",
         "category": "hibou"
@@ -165,6 +228,26 @@
         {
           "command": "hibou.triage",
           "when": "false"
+        },
+        {
+          "command": "hibou.checkStagedSecrets",
+          "when": "false"
+        },
+        {
+          "command": "hibou.signOut",
+          "when": "hibou.mode == 'connected' && hibou.state != 'signedOut' && hibou.state != 'unconfigured' && hibou.state != 'unset'"
+        },
+        {
+          "command": "hibou.openRepo",
+          "when": "hibou.mode == 'connected'"
+        },
+        {
+          "command": "hibou.prepareDependencyFixes",
+          "when": "hibou.mode == 'connected'"
+        },
+        {
+          "command": "hibou.reviewDependencyPatch",
+          "when": "hibou.mode == 'connected'"
         }
       ],
       "view/title": [
@@ -175,14 +258,7 @@
         },
         {
           "command": "hibou.openRepo",
-          "when": "view == hibou.findings",
-          "group": "navigation"
-        }
-      ],
-      "scm/title": [
-        {
-          "command": "hibou.checkStagedSecrets",
-          "when": "scmProvider == git",
+          "when": "view == hibou.findings && hibou.mode == 'connected'",
           "group": "navigation"
         }
       ]

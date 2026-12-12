@@ -6,10 +6,9 @@
   const SEVERITIES = ["critical", "high", "medium", "low", "info", "unknown"];
   const PAGE = 200;
 
-  // The web UI's findings filters (site/src/views/repo/VulnerabilitiesTab.vue,
-  // lib/riskFilters.ts, lib/cweFilters.ts): same keys, values and wording.
   const FIELDS = [
-    { key: "type", label: "Type", options: ["dependency", "sast", "secret", "malware", "dast", "container", "fuzzing", "manual", "generic"] },
+    { key: "type", label: "Type", options: ["dependency", "sast", "iac", "secret", "malware", "dast", "container", "fuzzing", "manual", "generic"] },
+    { key: "category", label: "Category", options: ["sast", "iac", "dependency", "secret"] },
     { key: "severity", label: "Severity", options: ["critical", "high", "medium", "unknown", "low", "info"] },
     { key: "status", label: "Status", options: ["detected", "resolved", "suppressed"] },
     { key: "acceptance", label: "Triage", options: ["open", "accepted", "risk_accepted", "false_positive", "disputed"] },
@@ -30,11 +29,12 @@
   let data = null;
   let suggest = { items: [], index: 0, start: 0, end: 0 };
   const shown = {}; // group key -> rows shown
+  const expandedFlows = new Set(); // finding key -> flow expanded
   let draftQuery = null; // text typed but not applied yet
+  let presetsOpen = false;
 
-  // CWE catalog answers (async): sets once, searches per query.
   let cweSets = null;
-  const cweSearches = new Map(); // query -> entries
+  const cweSearches = new Map();
   let cweRequest = 0;
 
   window.addEventListener("message", (event) => {
@@ -53,6 +53,12 @@
       }
     }
   });
+  window.addEventListener("click", (e) => {
+    if (presetsOpen && !e.target.closest(".presets-wrap")) {
+      presetsOpen = false;
+      render();
+    }
+  });
   vscode.postMessage({ type: "ready" });
 
   function send(msg) {
@@ -65,14 +71,13 @@
   function el(tag, attrs, ...children) {
     const node = document.createElement(tag);
     for (const [k, v] of Object.entries(attrs || {})) {
-      // aria-* states need an explicit "false" (aria-expanded, aria-selected…).
       if (k.startsWith("aria-") && typeof v === "boolean") {
         node.setAttribute(k, String(v));
         continue;
       }
       if (v === undefined || v === null || v === false) continue;
       if (k === "class") node.className = v;
-      else if (k === "style") Object.assign(node.style, v); // CSSOM: allowed by the CSP, unlike style="" attributes
+      else if (k === "style") Object.assign(node.style, v);
       else if (k.startsWith("on")) node.addEventListener(k.slice(2), v);
       else if (k === "text") node.textContent = v;
       else node.setAttribute(k, v === true ? "" : String(v));
@@ -85,38 +90,56 @@
   }
   const icon = (name, cls) => el("span", { class: `codicon codicon-${name}${cls ? " " + cls : ""}`, "aria-hidden": "true" });
 
+  function compactCount(n) {
+    if (n < 1000) return String(n);
+    if (n < 10000) return `${(n / 1000).toFixed(1)}k`;
+    return `${Math.round(n / 1000)}k`;
+  }
+
+  function normUri(u) {
+    if (!u) return "";
+    try {
+      return decodeURIComponent(u).replace(/^file:\/\/\/([A-Za-z]):/, (_, d) => `file:///${d.toLowerCase()}:`);
+    } catch {
+      return u;
+    }
+  }
+
   function tabOf(f) {
-    if (f.type === "dependency" || f.type === "container" || f.type === "malware") return "dependencies";
-    if (f.type === "secret") return "secrets";
+    if (f.category === "iac") return "iac";
+    if (f.type === "dependency" || f.type === "container" || f.type === "malware" || f.category === "dependency") return "dependencies";
+    if (f.type === "secret" || f.category === "secret") return "secrets";
     return "code";
   }
   const carried = (f) => f.presence && f.presence !== "reported";
   const muted = (f) => f.status === "suppressed" || f.accepted;
 
-  // The tabs are shortcuts that write a type condition into the filter, so
-  // the filter bar always shows what is applied (like the web UI's CWE page,
-  // which opens the findings list with a query).
   const TAB_TERMS = {
+    all: "",
     code: "-type:dependency,container,malware,secret",
+    iac: "category:iac",
     dependencies: "type:dependency,container,malware",
     secrets: "type:secret",
   };
-  const TYPE_TERM = /(^|\s)-?type:\S+/g;
+  const TYPE_TERM = /(^|\s)(?:-?type:\S+|category:iac\b)/g;
 
   function activeTab(query) {
+    if (!query.trim()) return "all";
     const terms = (query.match(TYPE_TERM) || []).map((t) => t.trim());
-    if (terms.length !== 1) return "";
-    return Object.keys(TAB_TERMS).find((k) => TAB_TERMS[k] === terms[0]) || "";
+    if (terms.length !== 1) return "all";
+    return Object.keys(TAB_TERMS).find((k) => k !== "all" && TAB_TERMS[k] === terms[0]) || "all";
   }
 
   function withTab(query, tab) {
     const rest = query.replace(TYPE_TERM, " ").replace(/\s+/g, " ").trim();
-    return tab ? `${TAB_TERMS[tab]}${rest ? " " + rest : ""}` : rest;
+    const term = TAB_TERMS[tab] || "";
+    return term ? `${term}${rest ? " " + rest : ""}` : rest;
   }
 
   function visibleFindings() {
     const st = data.state;
-    return data.findings.filter((f) => (!st.thisFile || (f.uri && f.uri === data.activeUri)) && (!st.hideUnconfirmed || !carried(f)));
+    const active = normUri(data.activeUri);
+    return data.findings.filter((f) => (!st.thisFile || (f.uri && normUri(f.uri) === active)) && (!st.hideUnconfirmed || !carried(f)));
   }
 
   function counts(list) {
@@ -130,18 +153,19 @@
     return el(
       "span",
       { class: "badges" },
-      SEVERITIES.filter((s) => c[s]).map((s) => el("span", { class: `badge sev-${s}`, title: `${c[s]} ${s}`, text: String(c[s]) })),
+      SEVERITIES.filter((s) => c[s]).map((s) => el("span", { class: `badge sev-${s}`, title: `${c[s]} ${s}`, text: compactCount(c[s]) })),
     );
   }
 
+  const hasLocalFallback = (st) => !!st && st.mode === "connected" && st.state !== "ready" && st.local && st.local.state === "ready";
+  const isShowingFindings = (st) => !!st && (st.state === "ready" || hasLocalFallback(st) || (multiRepo() && readyRepos().length > 0));
+
   function render() {
     if (!data) return;
-    // Updates arrive while the user types: keep focus, caret and the open
-    // suggestions across the redraw.
     const focused = document.activeElement;
     const active = focused && focused.id;
     const caret = active === "q" ? [focused.selectionStart, focused.selectionEnd] : null;
-    app.replaceChildren(overview(), tabs(), toolbar(), body());
+    app.replaceChildren(fallbackBanner(), overview(), tabs(), toolbar(), body());
     if (active) {
       const again = document.getElementById(active);
       if (again) {
@@ -154,23 +178,58 @@
     }
   }
 
+  // ---- calm local fallback banner -----------------------------------------
+  function fallbackBanner() {
+    const st = data.status;
+    if (!hasLocalFallback(st)) return el("span");
+    const btn = (label, command) => el("button", { class: "banner-btn", onclick: () => send({ type: "command", command }) }, label);
+    let text = "Local Fouine analysis active";
+    const actions = [];
+    switch (st.state) {
+      case "signedOut":
+        text = "Local analysis active · Sign in to sync dependencies, secrets & triage";
+        actions.push(btn("Sign in", "hibou.signIn"), btn("Set server", "hibou.setServer"), btn("Local Mode", "hibou.scanLocally"));
+        break;
+      case "untracked":
+        text = "Local analysis active · Repository not tracked by Hibou";
+        actions.push(btn("Refresh", "hibou.refresh"), btn("Local Mode", "hibou.scanLocally"));
+        break;
+      case "noSnapshot":
+        text = "Local analysis active · No Hibou scan for this commit yet";
+        actions.push(btn("Open in hibou", "hibou.openRepo"), btn("Refresh", "hibou.refresh"));
+        break;
+      case "error":
+        text = "Local analysis active · Hibou server unreachable";
+        actions.push(btn("Retry", "hibou.refresh"), btn("Set server", "hibou.setServer"), btn("Logs", "hibou.showLogs"));
+        break;
+    }
+    return el("div", { class: "fallback-banner" }, icon("info"), el("span", { class: "banner-text", text }), el("div", { class: "banner-actions" }, actions));
+  }
+
   // ---- overview -----------------------------------------------------------
   function overview() {
     const st = data.status;
-    if (!st || st.state !== "ready") return emptyState(st);
+    if (!isShowingFindings(st)) return emptyState(st);
     const all = (data.all || data.findings).filter((f) => !muted(f));
     const c = counts(all);
     const total = Object.values(c).reduce((a, b) => a + b, 0);
-    const repo = st.repo ? `${st.repo.org}/${st.repo.repo}` : "";
-    const snap = st.snapshot;
+    const repo = st.repo ? `${st.repo.org}/${st.repo.repo}` : st.root ? st.root.split(/[\\/]/).pop() : "";
     let scan = "";
-    if (multiRepo()) {
-      scan = `Findings of ${readyRepos().length} repositories`;
-    } else if (snap) {
-      scan = snap.atHead ? "scan of this commit" : `scan of ${snap.commit.slice(0, 7)} on ${snap.ref}`;
-      scan += " · " + ago(snap.createdAt);
+    if (data.mode === "local" || hasLocalFallback(st)) {
+      const l = st.local || {};
+      const parts = ["Fouine" + (l.version ? ` v${l.version}` : "")];
+      if (l.ruleCount) parts.push(`${l.ruleCount} rules`);
+      if (l.indexedFiles !== undefined) parts.push(`${l.indexedFiles} files`);
+      if (l.lastScanMs !== undefined) parts.push(`${l.lastScanMs} ms`);
+      scan = parts.join(" · ");
+    } else if (multiRepo()) {
+      scan = `Findings across ${readyRepos().length} repositories`;
+    } else if (st.snapshot) {
+      scan = st.snapshot.atHead ? "scan of this commit" : `scan of ${st.snapshot.commit.slice(0, 7)} on ${st.snapshot.ref}`;
+      scan += " · " + ago(st.snapshot.createdAt);
     }
-    const gate = st.gate && !multiRepo()
+
+    const gate = st.gate && !multiRepo() && st.state === "ready"
       ? el(
           "button",
           {
@@ -182,18 +241,23 @@
           ` PR #${st.gate.pr} gate ${st.gate.state === "pending" ? "pending" : st.gate.passed ? "passed" : "failed"}`,
         )
       : null;
+
+    const modeAction =
+      data.mode === "local"
+        ? el("button", { class: "mode-pill", title: "Connect to a Hibou server", onclick: () => send({ type: "command", command: "hibou.connect" }) }, icon("plug"), " Connect")
+        : null;
+
     return el(
       "section",
       { class: "overview" },
       el(
         "div",
         { class: "repo-line" },
-        icon("repo"),
+        icon(data.mode === "local" ? "shield" : "repo"),
         repoPicker(repo),
         st.branch && !multiRepo() ? el("span", { class: "branch" }, icon("git-branch"), st.branch) : null,
         el("span", { class: "spacer" }),
-        el("button", { class: "icon-btn", title: "Open in hibou", onclick: () => send({ type: "command", command: "hibou.openRepo" }) }, icon("link-external")),
-        el("button", { class: "icon-btn", title: "Refresh", onclick: () => send({ type: "refresh" }) }, icon(data.loading ? "loading codicon-modifier-spin" : "refresh")),
+        modeAction,
       ),
       el("div", { class: "scan", text: scan }),
       gate,
@@ -212,7 +276,7 @@
               title: "Show only malicious packages (adds type:malware to the filter)",
               onclick: () => {
                 draftQuery = null;
-                setView({ query: withTab(data.state.query, "").concat(" type:malware").trim() });
+                setView({ query: withTab(data.state.query, "all").concat(" type:malware").trim() });
               },
             },
             biohazard(),
@@ -224,11 +288,12 @@
             "button",
             {
               class: "kev-line",
-              title: "Show only known-exploited findings (adds exploited:true to the filter)",
+              title: "Toggle known-exploited findings filter (exploited:true)",
               onclick: () => {
                 draftQuery = null;
                 const q = data.state.query;
-                if (!/(^|\s)exploited:true\b/.test(q)) setView({ query: q ? `${q} exploited:true` : "exploited:true" });
+                const hasKev = /(^|\s)exploited:true\b/.test(q);
+                setView({ query: hasKev ? q.replace(/(^|\s)exploited:true\b/g, " ").trim() : q ? `${q} exploited:true` : "exploited:true" });
               },
             },
             flame(),
@@ -240,22 +305,19 @@
         { class: "legend" },
         total
           ? SEVERITIES.filter((s) => c[s]).map((s) => el("span", { class: "legend-item" }, el("span", { class: `dot sev-${s}` }), `${c[s]} ${s}`))
-          : el("span", { class: "muted", text: "No open findings in this scan" }),
+          : el("span", { class: "muted", text: data.loading ? "Loading findings…" : "No open findings" }),
       ),
     );
   }
 
   const kevCount = (list) => list.filter((f) => f.kev).length;
-  const readyRepos = () => (data.repos || []).filter((r) => r.state === "ready");
-  // Grouping by repository only makes sense when there are several.
+  const readyRepos = () => (data.repos || []).filter((r) => r.state === "ready" || r.localReady);
   const multiRepo = () => data.allRepos && readyRepos().length > 1;
   const malwareCount = (list) => list.filter(isMalware).length;
 
-  // Several repositories in the workspace (nested checkouts): show one at a
-  // time and say which. "Active editor" follows the file being edited.
   function repoPicker(label) {
     const repos = readyRepos();
-    if (repos.length < 2) return el("span", { class: "repo", text: label });
+    if (repos.length < 2) return el("span", { class: "repo", text: label, title: (data.status && data.status.root) || label });
     const FOLLOW = "\u0000follow";
     return el(
       "select",
@@ -264,28 +326,41 @@
         title: data.allRepos ? "Every repository of the workspace" : data.followsEditor ? "Following the active editor's repository" : "Repository shown (pinned)",
         onchange: (e) => setView({ root: e.target.value === FOLLOW ? "" : e.target.value }),
       },
-      repos.map((r) => el("option", { value: r.root, selected: !data.allRepos && r.root === data.status.root, text: r.label, title: r.root })),
+      repos.map((r) => el("option", { value: r.root, selected: !data.allRepos && data.status && r.root === data.status.root, text: r.badge ? `${r.label} [${r.badge}]` : r.label, title: r.detail || r.root })),
       el("option", { value: "*", selected: data.allRepos, text: `All repositories (${repos.length})` }),
       el("option", { value: FOLLOW, text: data.followsEditor ? "✓ Follow active editor" : "Follow active editor" }),
     );
   }
 
   function emptyState(st) {
-    const state = st ? st.state : "starting";
+    const state = st ? st.state : "unset";
     const box = (iconName, title, detail, ...actions) =>
       el("section", { class: "empty" }, icon(iconName, "big"), el("div", { class: "empty-title", text: title }), detail ? el("div", { class: "muted", text: detail }) : null, el("div", { class: "actions" }, actions));
     const btn = (label, command, primary) => el("button", { class: primary ? "btn primary" : "btn", onclick: () => send({ type: "command", command }) }, label);
     switch (state) {
+      case "unset":
       case "unconfigured":
-        return box("plug", "Connect to hibou", "Set your hibou server to see security findings in your code.", btn("Set server URL", "hibou.setServer", true));
+        return el(
+          "section",
+          { class: "empty welcome" },
+          icon("shield", "big"),
+          el("div", { class: "empty-title", text: "hibou" }),
+          el("div", { class: "muted", text: "Live SAST & IaC analysis powered by Fouine, plus dependency, secret, and PR gate insights from Hibou." }),
+          el("div", { class: "actions" }, btn("Connect to Hibou", "hibou.connect", true), btn("Scan Locally", "hibou.scanLocally", false)),
+          el("div", { class: "muted tiny", text: "Local mode runs 100% offline with zero account needed." }),
+        );
+      case "setupNeeded":
+        return box("tools", "Local analyzer setup needed", st && st.message, btn("Set Fouine Path", "hibou.setFouinePath", true), btn("Connect to Hibou", "hibou.connect", false), btn("Retry", "hibou.restart", false));
+      case "noWorkspace":
+        return box("folder-opened", "No folder open", st && st.message, btn("Open Folder", "workbench.action.files.openFolder", true));
       case "signedOut":
-        return box("account", "Sign in to hibou", st && st.message, btn("Sign in", "hibou.signIn", true));
+        return box("account", "Sign in to hibou", st && st.message, btn("Sign in", "hibou.signIn", true), btn("Set server", "hibou.setServer"), btn("Scan Locally", "hibou.scanLocally"));
       case "untracked":
-        return box("circle-slash", "Not tracked by hibou", st && st.message);
+        return box("circle-slash", "Not tracked by hibou", st && st.message, btn("Refresh", "hibou.refresh"), btn("Scan Locally", "hibou.scanLocally"));
       case "noSnapshot":
-        return box("history", "No scan yet", st && st.message);
+        return box("history", "No scan yet", st && st.message, btn("Open in hibou", "hibou.openRepo", true), btn("Refresh", "hibou.refresh"), btn("Scan Locally", "hibou.scanLocally"));
       case "error":
-        return box("warning", "hibou is unavailable", st && st.message, btn("Set server URL", "hibou.setServer"));
+        return box("warning", "hibou is unavailable", st && st.message, btn("Retry", "hibou.restart", true), btn("Show Logs", "hibou.showLogs"), btn("Set server", "hibou.setServer"), btn("Scan Locally", "hibou.scanLocally"));
       default:
         return box("loading codicon-modifier-spin", "Starting…", "");
     }
@@ -293,10 +368,12 @@
 
   // ---- tabs and toolbar ---------------------------------------------------
   function tabs() {
-    if (!data.status || data.status.state !== "ready") return el("span");
+    if (!isShowingFindings(data.status)) return el("span");
     const current = activeTab(data.state.query);
+    const list = (data.all || data.findings).filter((f) => !muted(f));
+    const countFor = (id) => (id === "all" ? list.length : list.filter((f) => tabOf(f) === id).length);
     const tab = (id, label, iconName) => {
-      const n = (data.all || data.findings).filter((f) => tabOf(f) === id && !muted(f)).length;
+      const n = countFor(id);
       const on = current === id;
       return el(
         "button",
@@ -304,22 +381,25 @@
           class: `tab${on ? " active" : ""}`,
           role: "tab",
           "aria-selected": on,
-          title: on ? "Remove this filter" : `Filter: ${TAB_TERMS[id]}`,
+          title: id === "all" ? "Show all findings" : on ? "Show all findings" : `Filter: ${TAB_TERMS[id]}`,
           onclick: () => {
             draftQuery = null;
-            setView({ query: withTab(data.state.query, on ? "" : id) });
+            setView({ tab: id, query: withTab(data.state.query, id) });
           },
         },
         icon(iconName),
-        ` ${label}`,
-        el("span", { class: "tab-count", text: String(n) }),
+        el("span", { class: "tab-label", text: label }),
+        el("span", { class: "tab-count", text: compactCount(n) }),
       );
     };
-    return el("nav", { class: "tabs", role: "tablist" }, tab("code", "Code", "code"), tab("dependencies", "Dependencies", "package"), tab("secrets", "Secrets", "key"));
+    if (data.mode === "local") {
+      return el("nav", { class: "tabs", role: "tablist" }, tab("all", "All", "list-flat"), tab("code", "SAST", "code"), tab("iac", "IaC", "server-environment"), tab("secrets", "Secrets", "key"));
+    }
+    return el("nav", { class: "tabs", role: "tablist" }, tab("all", "All", "list-flat"), tab("code", "Code", "code"), tab("dependencies", "Deps", "package"), tab("secrets", "Secrets", "key"));
   }
 
   function toolbar() {
-    if (!data.status || data.status.state !== "ready") return el("span");
+    if (!isShowingFindings(data.status)) return el("span");
     const st = data.state;
     const value = draftQuery !== null ? draftQuery : st.query;
     const input = el("input", {
@@ -332,7 +412,7 @@
       "aria-expanded": suggest.items.length > 0,
       placeholder: "Filter: severity:high AND file:cmd/",
       value,
-      title: "Same filter language as the hibou web UI. Enter to apply, Tab to complete.",
+      title: "Enter to apply, Tab to complete.",
       oninput: (e) => {
         draftQuery = e.target.value;
         computeSuggestions(e.target);
@@ -374,22 +454,7 @@
         if (e.key === "ArrowDown" || e.key === "ArrowUp") suggest.picked = true;
       },
     });
-    const presets = el(
-      "select",
-      {
-        class: "presets",
-        title: data.presetsError || "Your hibou search presets",
-        disabled: !data.presets.length,
-        onchange: (e) => {
-          if (e.target.value) {
-            draftQuery = null;
-            setView({ query: e.target.value });
-          }
-        },
-      },
-      el("option", { value: "", text: data.presets.length ? "Presets" : data.presetsError ? "Presets: newer server needed" : "No presets" }),
-      data.presets.map((p) => el("option", { value: p.query, title: p.query, selected: p.query === st.query, text: p.name })),
-    );
+
     const chip = (label, on, iconName, patch, title) =>
       el("button", { class: `chip${on ? " on" : ""}`, title, "aria-pressed": on, onclick: () => setView(patch) }, icon(iconName), ` ${label}`);
     const group = el(
@@ -416,20 +481,132 @@
       el(
         "div",
         { class: "row" },
-        presets,
+        presetsControl(st.query),
         group,
         chip("This file", st.thisFile, "file", { thisFile: !st.thisFile }, "Only findings in the active editor's file"),
-        chip("Re-confirmed only", st.hideUnconfirmed, "eye-closed", { hideUnconfirmed: !st.hideUnconfirmed }, "Hide findings the latest scan did not re-confirm"),
+        data.mode === "connected" ? chip("Re-confirmed only", st.hideUnconfirmed, "eye-closed", { hideUnconfirmed: !st.hideUnconfirmed }, "Hide findings the latest scan did not re-confirm") : null,
         collapseAllButton(),
       ),
     );
   }
 
-  // Collapse or expand every group of the current list, as VS Code's views do.
+  // ---- multi-tier presets popover -----------------------------------------
+  function presetsControl(currentQuery) {
+    const all = data.presets || [];
+    const active = all.find((p) => p.query === currentQuery);
+    const activeLabel = active ? (active.scope === "org" ? `Team · ${active.name}` : active.name) : "Presets";
+
+    const section = (title, items) => {
+      if (!items.length) return null;
+      return el(
+        "div",
+        { class: "preset-sec" },
+        el("div", { class: "preset-sec-title", text: title }),
+        items.map((p) =>
+          el(
+            "div",
+            { class: `preset-row${active && active.id === p.id ? " active" : ""}` },
+            el(
+              "button",
+              {
+                class: "preset-pick",
+                title: p.query,
+                onclick: () => {
+                  presetsOpen = false;
+                  draftQuery = null;
+                  setView({ query: p.query });
+                },
+              },
+              icon(active && active.id === p.id ? "check" : "bookmark"),
+              el("span", { class: "preset-name", text: p.name }),
+            ),
+            p.editable
+              ? el(
+                  "button",
+                  {
+                    class: "icon-btn preset-del",
+                    title: `Delete "${p.name}"`,
+                    onclick: (e) => {
+                      e.stopPropagation();
+                      presetsOpen = false;
+                      send({ type: "deletePreset", id: p.id, name: p.name, scope: p.scope });
+                    },
+                  },
+                  icon("trash"),
+                )
+              : null,
+          ),
+        ),
+      );
+    };
+
+    const queryToSave = (draftQuery !== null ? draftQuery : currentQuery).trim();
+    const canSave = queryToSave.length > 0 && !data.error;
+
+    return el(
+      "div",
+      { class: "presets-wrap" },
+      el(
+        "button",
+        {
+          class: `chip presets-btn${active ? " on" : ""}`,
+          "aria-expanded": presetsOpen,
+          title: data.presetsError || "Filter presets (Built-in, Team, Mine, Local)",
+          onclick: (e) => {
+            e.stopPropagation();
+            presetsOpen = !presetsOpen;
+            render();
+          },
+        },
+        icon("bookmark"),
+        el("span", { class: "preset-btn-text", text: activeLabel }),
+        icon("chevron-down"),
+      ),
+      presetsOpen
+        ? el(
+            "div",
+            { class: "presets-pop", onclick: (e) => e.stopPropagation() },
+            currentQuery
+              ? el(
+                  "button",
+                  {
+                    class: "preset-action",
+                    onclick: () => {
+                      presetsOpen = false;
+                      draftQuery = null;
+                      setView({ query: "" });
+                    },
+                  },
+                  icon("clear-all"),
+                  " Reset active filter",
+                )
+              : null,
+            section("Built-in", all.filter((p) => p.scope === "builtin")),
+            section("Team", all.filter((p) => p.scope === "org")),
+            section("Mine", all.filter((p) => p.scope === "user")),
+            section("Local", all.filter((p) => p.scope === "local")),
+            el("div", { class: "preset-sep" }),
+            el(
+              "button",
+              {
+                class: "preset-action",
+                disabled: !canSave,
+                title: canSave ? `Save "${queryToSave}" as a preset` : "Type and apply a valid filter query first",
+                onclick: () => {
+                  presetsOpen = false;
+                  send({ type: "savePreset", query: queryToSave });
+                },
+              },
+              icon("add"),
+              " Save current filter…",
+            ),
+          )
+        : null,
+    );
+  }
+
   function collapseAllButton() {
     const by = activeTab(data.state.query) === "dependencies" ? "package" : data.state.groupBy;
-    // Every level: repositories and the groups inside them, so expanding a
-    // repository afterwards shows its groups still collapsed.
     const list = visibleFindings();
     let keys;
     if (multiRepo()) {
@@ -468,194 +645,188 @@
   function valueCounts(field) {
     const counts = new Map();
     for (const f of data.all || data.findings) {
-      const v = field.dynamic(f);
-      if (v) counts.set(v, (counts.get(v) || 0) + 1);
-      if (field.key === "file" && v && v.includes("/")) {
-        const dir = v.slice(0, v.lastIndexOf("/") + 1);
-        counts.set(dir, (counts.get(dir) || 0) + 1);
-      }
+      for (const v of field.dynamic(f)) if (v) counts.set(v, (counts.get(v) || 0) + 1);
     }
     return [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
   }
 
-  // CWEs in the current findings, with their titles and counts.
-  function cwesInView() {
-    const byId = new Map();
-    for (const f of data.all || data.findings) {
-      for (const c of f.cwes || []) {
-        const e = byId.get(c.id) || { id: c.id, name: c.name, count: 0 };
-        e.count++;
-        byId.set(c.id, e);
-      }
-    }
-    return [...byId.values()].sort((a, b) => b.count - a.count || a.id - b.id);
-  }
-
-  function requestCWESearch(query, roots) {
-    const key = roots ? "" : query;
-    if (cweSearches.has(key)) return cweSearches.get(key);
-    cweSearches.set(key, null); // pending
-    send({ type: "cweSearch", id: ++cweRequest, query: key, roots });
-    return null;
+  function makeSuggestItem(kind, label, insert, sub, count, exclude) {
+    return { kind, label, insert, sub, count, exclude };
   }
 
   function computeSuggestions(input) {
-    const text = input.value;
-    const cursor = input.selectionStart ?? text.length;
-    const { start, end, word } = wordAt(text, cursor);
-    const items = [];
-    const header = (label) => items.push({ kind: "header", label });
-    const colon = word.indexOf(":");
-    const negated = word.startsWith("-") ? "-" : "";
-    if (colon > 0) {
-      const key = word.slice(negated.length, colon).toLowerCase();
+    const cursor = input.selectionStart ?? input.value.length;
+    const { start, end, word } = wordAt(input.value, cursor);
+    suggest = { items: [], index: 0, start, end, picked: false };
+    const neg = word.startsWith("-");
+    const clean = neg ? word.slice(1) : word;
+    const colon = clean.indexOf(":");
+    if (colon >= 0) {
+      const key = clean.slice(0, colon).toLowerCase();
+      const val = clean.slice(colon + 1);
       const field = FIELDS.find((f) => f.key === key);
-      const rawValue = word.slice(colon + 1);
-      const comma = rawValue.lastIndexOf(",");
-      const before = word.slice(0, colon + 1) + rawValue.slice(0, comma + 1);
-      const prefix = rawValue.slice(comma + 1);
-      const lower = prefix.toLowerCase();
-      const value = (v, sub, count, iconName) => items.push({ insert: before + quote(v), label: v, sub, count, kind: "value", iconName });
-      if (field) {
-        if (!negated && !rawValue) items.push({ insert: `-${field.key}:`, label: `Exclude ${field.label.toLowerCase()}`, count: `-${field.key}:`, kind: "exclude" });
-        if (field.key === "cwe" || field.key === "cwe-tree") {
-          const id = lower.replace(/^cwe-/, "");
-          const local = cwesInView().filter((c) => !id || String(c.id).startsWith(id) || c.name.toLowerCase().includes(lower));
-          if (local.length) {
-            header("In this view");
-            for (const c of local.slice(0, 20)) value(String(c.id), c.name, String(c.count));
-          }
-          const remote = id ? requestCWESearch(id, false) : field.key === "cwe-tree" ? requestCWESearch("", true) : [];
-          const seen = new Set(local.map((c) => c.id));
-          const rest = (remote || []).filter((c) => !seen.has(c.id));
-          if (rest.length) {
-            header(id ? "CWE catalog" : "Start from a pillar");
-            for (const c of rest.slice(0, 20)) value(String(c.id), c.name, c.descendants ? `${c.descendants} sub-types` : "");
-          } else if (remote === null) {
-            items.push({ kind: "hint", label: "Searching the CWE catalog…" });
-          }
-          if (!items.some((i) => i.kind === "value") && remote !== null && field.description) items.push({ kind: "hint", label: field.description });
-        } else if (field.key === "cwe-set" || field.key === "cwe-category") {
-          if (!cweSets) {
-            send({ type: "cweSets" });
-            items.push({ kind: "hint", label: "Loading CWE lists…" });
-          } else {
-            const list = field.key === "cwe-set" ? cweSets.sets || [] : cweSets.categories || [];
-            for (const set of list) {
-              if (!lower || set.slug.includes(lower) || set.name.toLowerCase().includes(lower)) value(set.slug, `${set.name} · ${set.member_count} CWEs`);
-            }
-          }
+      if (!field) return;
+      const prefix = (neg ? "-" : "") + key + ":";
+      if (field.options) {
+        const q = val.toLowerCase();
+        suggest.items = field.options
+          .filter((o) => o.startsWith(q))
+          .map((o) => makeSuggestItem("value", o, prefix + o));
+      } else if (field.suggestions) {
+        const q = val.toLowerCase();
+        suggest.items = field.suggestions
+          .filter(([v]) => v.toLowerCase().startsWith(q))
+          .map(([v, d]) => makeSuggestItem("value", v, prefix + v, d));
+      } else if (field.dynamic) {
+        const q = val.toLowerCase();
+        suggest.items = valueCounts(field)
+          .filter(([v]) => v.toLowerCase().includes(q))
+          .slice(0, 12)
+          .map(([v, n]) => makeSuggestItem("value", v, prefix + v, undefined, n));
+      } else if (key === "cwe-set" && cweSets) {
+        const q = val.toLowerCase();
+        suggest.items = (cweSets.sets || [])
+          .filter((s) => s.name.toLowerCase().includes(q) || s.slug.toLowerCase().includes(q))
+          .slice(0, 10)
+          .map((s) => makeSuggestItem("value", s.name, prefix + (/\s/.test(s.slug) ? `"${s.slug}"` : s.slug), s.kind, s.member_count));
+      } else if (key === "cwe-category" && cweSets) {
+        const q = val.toLowerCase();
+        suggest.items = (cweSets.categories || [])
+          .filter((c) => c.name.toLowerCase().includes(q))
+          .slice(0, 10)
+          .map((c) => makeSuggestItem("value", c.name, prefix + `"${c.name}"`));
+      } else if ((key === "cwe" || key === "cwe-tree") && data.mode === "connected") {
+        const q = val.trim();
+        if (!cweSets) send({ type: "cweSets" });
+        const entries = cweSearches.get(q);
+        if (!entries) {
+          send({ type: "cweSearch", id: ++cweRequest, query: q, roots: !q });
         } else {
-          let options = [];
-          if (field.options) options = field.options.map((o) => [o, "", ""]);
-          if (field.suggestions) options = field.suggestions.map(([v, label]) => [v, label, ""]);
-          if (field.dynamic) options = valueCounts(field).map(([v, n]) => [v, "", String(n)]);
-          for (const [v, sub, count] of options) {
-            if (v.toLowerCase().includes(lower) && v.toLowerCase() !== lower) value(v, sub, count);
-          }
-          if (!items.some((i) => i.kind === "value") && field.description) items.push({ kind: "hint", label: field.description });
+          suggest.items = entries.slice(0, 12).map((c) => makeSuggestItem("value", `CWE-${c.id} ${c.name}`, prefix + c.id, c.abstraction));
         }
       }
-    } else {
-      const prefix = word.slice(negated.length).toLowerCase();
-      for (const field of FIELDS) {
-        if (field.key.startsWith(prefix) || (prefix && field.label.toLowerCase().startsWith(prefix))) {
-          items.push({ insert: `${negated}${field.key}:`, label: `${field.key}:`, sub: field.label, kind: "key" });
-        }
-      }
-      const before = text.slice(0, start).trim();
-      if (before && !/\b(AND|OR|NOT)$/i.test(before) && !before.endsWith("(")) {
-        for (const [c, sub] of CONNECTIVES) if (c.toLowerCase().startsWith(prefix)) items.push({ insert: c, label: c, sub, kind: "op" });
-      }
-      if (!prefix) items.splice(12);
+      return;
     }
-    const list = items.slice(0, 60);
-    // Pre-select the first real completion, not "Exclude …": Tab must not
-    // negate the filter by accident.
-    let first = list.findIndex((i) => selectable(i) && i.kind !== "exclude");
-    if (first < 0) first = list.findIndex(selectable);
-    suggest = { items: list, index: Math.max(first, 0), start, end, picked: false };
+
+    const q = clean.toLowerCase();
+    for (const f of FIELDS) {
+      if (f.key.startsWith(q) || f.label.toLowerCase().startsWith(q)) {
+        suggest.items.push(makeSuggestItem("key", `${neg ? "-" : ""}${f.key}:`, `${neg ? "-" : ""}${f.key}:`, f.description || f.label, undefined, neg));
+      }
+    }
+    if (!neg && q) {
+      for (const [op, desc] of CONNECTIVES) {
+        if (op.toLowerCase().startsWith(q)) suggest.items.push(makeSuggestItem("op", op, op + " ", desc));
+      }
+    }
+    suggest.items = suggest.items.slice(0, 12);
   }
 
-  const selectable = (item) => item.kind !== "header" && item.kind !== "hint";
-
-  function quote(value) {
-    return /[\s(),]/.test(value) ? JSON.stringify(value) : value;
-  }
+  const selectable = (it) => it && it.kind !== "header";
 
   function accept(input, item) {
     if (!item || !selectable(item)) return;
-    const text = input.value;
-    const tail = text.slice(suggest.end);
-    // A field name (or its negation, "-cwe:") waits for its value: no space.
-    const glue = item.kind === "key" || item.kind === "exclude" ? "" : tail.startsWith(" ") ? "" : " ";
-    const next = text.slice(0, suggest.start) + item.insert + glue + tail;
-    const cursor = suggest.start + item.insert.length + glue.length;
+    const before = input.value.slice(0, suggest.start);
+    const after = input.value.slice(suggest.end);
+    const tail = item.insert.endsWith(":") ? "" : after.startsWith(" ") ? "" : " ";
+    const next = before + item.insert + tail + after;
+    const pos = before.length + item.insert.length + tail.length;
     input.value = next;
     draftQuery = next;
-    input.setSelectionRange(cursor, cursor);
+    input.setSelectionRange(pos, pos);
     computeSuggestions(input);
     renderSuggestions();
   }
 
   function renderSuggestions() {
     const box = document.getElementById("suggest");
-    const input = document.getElementById("q");
-    if (!box || !input) return;
-    input.setAttribute("aria-expanded", String(suggest.items.length > 0));
-    const iconFor = (item) =>
-      item.kind === "exclude" ? icon("remove", "sg-exclude-icon") : item.kind === "key" ? icon("symbol-field") : item.kind === "op" ? icon("symbol-operator") : null;
+    if (!box) return;
+    if (!suggest.items.length) {
+      box.classList.remove("open");
+      box.replaceChildren();
+      return;
+    }
+    box.classList.add("open");
     box.replaceChildren(
-      ...suggest.items.map((item, i) => {
-        if (item.kind === "header") return el("div", { class: "sg-header", role: "presentation", text: item.label });
-        if (item.kind === "hint") return el("div", { class: "sg sg-hint", role: "presentation" }, icon("info"), el("span", { text: item.label }));
-        return el(
+      ...suggest.items.map((it, i) =>
+        el(
           "div",
           {
-            class: `sg sg-${item.kind}${i === suggest.index ? " active" : ""}`,
+            class: `sg sg-${it.kind}${i === suggest.index ? " active" : ""}${it.exclude ? " sg-exclude" : ""}`,
             role: "option",
-            "aria-selected": i === suggest.index,
             onmousedown: (e) => {
               e.preventDefault();
-              accept(input, item);
+              const input = document.getElementById("q");
+              if (input) accept(input, it);
             },
           },
-          iconFor(item),
-          el("span", { class: "sg-text" }, el("span", { class: "sg-label", text: item.kind === "value" && /^\d+$/.test(item.label) && suggest.items.some((x) => x.kind === "header") ? `CWE-${item.label}` : item.label }), item.sub ? el("span", { class: "sg-sub", text: item.sub }) : null),
-          item.count ? el("span", { class: "sg-count", text: item.count }) : null,
-        );
-      }),
+          icon(it.kind === "op" ? "symbol-operator" : it.kind === "key" ? "symbol-field" : "symbol-constant"),
+          el("span", { class: "sg-text" }, el("span", { class: "sg-label", text: it.label }), it.sub ? el("span", { class: "sg-sub", text: it.sub }) : null),
+          it.count !== undefined ? el("span", { class: "sg-count", text: String(it.count) }) : null,
+        ),
+      ),
     );
-    box.classList.toggle("open", suggest.items.length > 0);
     const active = box.querySelector(".sg.active");
     if (active) active.scrollIntoView({ block: "nearest" });
   }
 
   // ---- list -----------------------------------------------------------------
   function body() {
-    if (!data.status || data.status.state !== "ready") return el("span");
+    if (!isShowingFindings(data.status)) return el("span");
     const st = data.state;
     const list = visibleFindings();
     if (!list.length) {
-      const why = st.query || st.thisFile || st.hideUnconfirmed ? "Nothing matches the filter." : "No open findings.";
-      return el("section", { class: "empty small" }, icon("check", "big ok"), el("div", { class: "muted", text: why }));
+      if (data.loading) {
+        return el(
+          "section",
+          { class: "empty small" },
+          icon("loading", "big spin"),
+          el("div", { class: "muted", text: "Loading findings…" }),
+        );
+      }
+      const hasFilter = !!(st.query || st.thisFile || st.hideUnconfirmed);
+      return el(
+        "section",
+        { class: "empty small" },
+        icon(hasFilter ? "filter" : "check", hasFilter ? "big" : "big ok"),
+        el("div", { class: "muted", text: hasFilter ? "Nothing matches the filter." : "No open findings." }),
+        hasFilter
+          ? el("button", { class: "btn", onclick: () => ((draftQuery = null), setView({ query: "", thisFile: false, hideUnconfirmed: false })) }, "Clear filter")
+          : null,
+      );
     }
     const by = activeTab(st.query) === "dependencies" ? "package" : st.groupBy;
-    const header = list.some(hasRisk)
+
+    // Only show CVSS | EPSS column header when at least one expanded row actually displays risk metrics.
+    const anyExpandedRisk = list.some((f) => {
+      if (!hasRisk(f)) return false;
+      const gKey = expandedGroupKey(f, by);
+      return !st.collapsed.includes(gKey) && (!multiRepo() || !st.collapsed.includes(`repo:${f.root || ""}`));
+    });
+    const header = anyExpandedRisk
       ? el("div", { class: "list-head" }, el("span", { class: "spacer" }), el("span", { class: "risk" }, el("span", { title: "CVSS base score", text: "CVSS" }), el("span", { title: "Probability of exploitation in the next 30 days (FIRST EPSS)", text: "EPSS" })))
       : null;
+
     if (multiRepo()) {
       const byRoot = new Map();
       for (const f of list) byRoot.set(f.root || "", [...(byRoot.get(f.root || "") || []), f]);
-      const label = (root) => ((data.repos || []).find((r) => r.root === root) || {}).label || root.split(/[\\/]/).pop() || "repository";
+      const repoInfo = (root) => (data.repos || []).find((r) => r.root === root) || {};
+      const label = (root) => repoInfo(root).label || root.split(/[\\/]/).pop() || "repository";
       const repoSections = [...byRoot.entries()].sort((a, b) => label(a[0]).localeCompare(label(b[0])));
-      return el("section", { class: "list" }, header, repoSections.map(([root, items]) => repoSection(root, label(root), items, by)));
+      return el("section", { class: "list" }, header, repoSections.map(([root, items]) => repoSection(root, repoInfo(root), items, by)));
     }
     return el("section", { class: "list" }, header, groupFindings(list, by).map((g) => groupNode(g)));
   }
 
-  // Maven coordinates are long ("org.apache.logging.log4j:log4j-core"): the
-  // artifact names the package, the group goes to the tooltip.
+  function expandedGroupKey(f, by) {
+    let key;
+    if (by === "package" || (!f.path && f.package)) key = `${f.package || f.component || "?"}@${f.version || ""}`;
+    else if (by === "severity") key = f.severity;
+    else if (by === "rule") key = `${f.scanner || ""}|${f.rule || f.advisoryId || f.title}`;
+    else key = f.path || "(no file)";
+    return `${multiRepo() && f.root ? f.root + "|" : ""}${by}:${key}`;
+  }
+
   function packageLabel(f) {
     const name = f.package || f.component || "Unknown package";
     const artifact = name.includes(":") ? name.slice(name.lastIndexOf(":") + 1) : name;
@@ -678,14 +849,13 @@
           iconName = "circle-filled";
           break;
         case "rule":
-          key = `${f.scanner || ""}|${f.rule || f.advisoryId || f.title}`;
-          label = f.rule || f.advisoryId || f.title;
+          key = `${f.scanner || ""}|${f.rule || (!isRawUuid(f.advisoryId) ? f.advisoryId : "") || f.title}`;
+          label = f.rule || (!isRawUuid(f.advisoryId) ? f.advisoryId : "") || f.title;
           sub = f.scanner || "";
           iconName = "symbol-ruler";
           break;
         default:
           if (!f.path && f.package) {
-            // A dependency without a manifest location: group by package.
             key = `${f.package}@${f.version || ""}`;
             [label, sub] = packageLabel(f);
             iconName = "package";
@@ -704,14 +874,10 @@
     return [...map.values()].sort((a, b) => (by === "severity" ? SEVERITIES.indexOf(a.key) - SEVERITIES.indexOf(b.key) : exploited(a) - exploited(b) || rank(a) - rank(b) || b.items.length - a.items.length || a.label.localeCompare(b.label)));
   }
 
-  // ---- risk (ADR-038): the web UI's KEV flame, CVSS bands and EPSS -------
+  // ---- risk icons -----------------------------------------------------------
   const SVG = "http://www.w3.org/2000/svg";
-  // lucide "flame" (ISC), the icon the web UI uses for known-exploited.
   const FLAME = "M8.5 14.5A2.5 2.5 0 0 0 11 12c0-1.38-.5-2-1-3-1.072-2.143-.224-4.054 2-6 .5 2.5 2 4.9 4 6.5 2 1.6 3 3.5 3 5.5a7 7 0 1 1-14 0c0-1.153.433-2.294 1-3a2.5 2.5 0 0 0 2.5 2.5z";
   const KEV_TITLE = "Listed on a known-exploited catalog (CISA KEV / ENISA EUVD) — exploitation in the wild is documented";
-
-  // lucide "biohazard" (ISC) in the web UI's malware violet, drawn like the
-  // flame but without a badge (site/src/components/finding/MalwareIcon.vue).
   const BIOHAZARD = [
     ["circle", { cx: "12", cy: "11.9", r: "2" }],
     ["path", { d: "M6.7 3.4c-.9 2.5 0 5.2 2.2 6.7C6.5 9 3.7 9.6 2 11.6" }],
@@ -785,8 +951,6 @@
     return el("span", { class: "risk" }, cvss, epss);
   }
 
-  // What to handle first: exploited, then likely to be exploited, then
-  // severe. Muted (suppressed, accepted) rows sink to the bottom.
   function priority(a, b) {
     return (
       muted(a) - muted(b) ||
@@ -799,22 +963,22 @@
     );
   }
 
-  // "All repositories": one collapsible section per repository, holding the
-  // usual file or package groups.
-  function repoSection(root, label, items, by) {
+  function repoSection(root, info, items, by) {
     const st = data.state;
     const key = `repo:${root}`;
     const collapsed = st.collapsed.includes(key);
     const toggle = () => setView({ collapsed: collapsed ? st.collapsed.filter((k) => k !== key) : [...st.collapsed, key] });
+    const label = info.label || root.split(/[\\/]/).pop() || "repository";
     return el(
       "div",
       { class: "repo-section" },
       el(
         "button",
-        { class: "group-head repo-head", "aria-expanded": !collapsed, onclick: toggle, title: root },
+        { class: "group-head repo-head", "aria-expanded": !collapsed, onclick: toggle, title: info.detail || root },
         icon(collapsed ? "chevron-right" : "chevron-down", "chev"),
         icon("repo"),
         el("span", { class: "group-label", text: label }),
+        info.badge ? el("span", { class: `tag tag-${info.badge}`, text: info.badge }) : null,
         el("span", { class: "spacer" }),
         items.some((f) => isMalware(f) && !muted(f)) ? biohazard() : null,
         items.some((f) => f.kev && !muted(f)) ? flame() : null,
@@ -864,27 +1028,32 @@
 
   function row(f, by, risky) {
     const line = f.range.start.line + 1;
-    // Second line: what identifies the finding, small and muted.
+    const advId = isRawUuid(f.advisoryId) ? undefined : f.advisoryId;
     let sub;
     if (f.history) sub = `in git history · ${(f.commit || "").slice(0, 7)}`;
-    else if (f.advisoryId) sub = [f.advisoryId, by !== "package" && f.component].filter(Boolean).join(" · ");
+    else if (advId || f.package || f.component) sub = [advId, by !== "package" && (f.component || f.package), f.version && !advId ? f.version : ""].filter(Boolean).join(" · ");
     else if (by === "file") sub = [f.rule, f.uri ? `L${line}` : ""].filter(Boolean).join(" · ");
     else sub = [f.rule, f.path ? `${f.path.split("/").pop()}${f.uri ? ":" + line : ""}` : ""].filter(Boolean).join(" · ");
-    // State as small icons (tooltip explains), so the title keeps the room.
+
     const marks = [];
     if (f.history) marks.push(["history", "mark-warn", `No longer in the code, still in git history (commit ${(f.commit || "").slice(0, 7)}): rotate the secret`]);
     if (f.status === "suppressed") marks.push(["eye-closed", "", "Suppressed in source"]);
     if (f.accepted) marks.push(["pass", "", "Accepted in hibou"]);
     if (carried(f)) marks.push(["unverified", "", "Not re-confirmed by the latest scan"]);
     if (f.edited && !f.history) marks.push(["diff-modified", "", "Code changed since the scan; may already be fixed"]);
-    const open = () => (f.uri ? send({ type: "open", uri: f.uri, line: f.range.start.line }) : send({ type: "openWeb", url: f.webUrl }));
+
+    const flowKey = f.fingerprint || `${f.path}:${line}:${f.rule}`;
+    const hasFlow = Array.isArray(f.codeFlow) && f.codeFlow.length > 0;
+    const flowOpen = hasFlow && expandedFlows.has(flowKey);
+
+    const open = () => (f.uri ? send({ type: "open", uri: f.uri, line: f.range.start.line, column: f.range.start.character }) : f.webUrl && send({ type: "openWeb", url: f.webUrl }));
     const tooltip = [
       f.title,
       isMalware(f) && MALWARE_TITLE,
       f.kev && "Known exploited (CISA KEV / ENISA EUVD)",
       f.cvss !== undefined && `CVSS ${f.cvssVersion || ""} ${f.cvss.toFixed(1)}`.replace(/\s+/g, " "),
       f.epss !== undefined && `EPSS ${formatEPSS(f.epss)} (${formatPercentile(f.epssPercentile || 0)} percentile)`,
-      f.advisoryId && `Advisory: ${f.advisoryId}`,
+      advId && `Advisory: ${advId}`,
       f.component && `Package: ${f.component}`,
       f.scanner && `Scanner: ${f.scanner}`,
       f.rule && `Rule: ${f.rule}`,
@@ -893,36 +1062,85 @@
     ]
       .filter(Boolean)
       .join("\n");
+
+    const originBadge =
+      data.mode === "connected" && f.origin === "local"
+        ? el("span", { class: "tag tag-local", text: "local" })
+        : null;
+
     return el(
       "div",
-      {
-        class: `item${muted(f) ? " muted" : ""}${carried(f) ? " carried" : ""}`,
-        tabindex: "0",
-        role: "button",
-        title: tooltip,
-        onclick: open,
-        onkeydown: (e) => (e.key === "Enter" || e.key === " ") && (e.preventDefault(), open()),
-      },
-      el("span", { class: "lead" }, el("span", { class: `dot sev-${f.severity}`, title: f.severity, role: "img", "aria-label": f.severity }), isMalware(f) ? biohazard() : f.kev ? flame() : null),
+      { class: "item-wrap" },
       el(
-        "span",
-        { class: "body" },
-        el("span", { class: "title", text: f.title || f.rule || f.advisoryId || "finding" }),
-        sub || marks.length
+        "div",
+        {
+          class: `item${muted(f) ? " muted" : ""}${carried(f) ? " carried" : ""}`,
+          tabindex: "0",
+          role: "button",
+          title: tooltip,
+          onclick: open,
+          onkeydown: (e) => (e.key === "Enter" || e.key === " ") && (e.preventDefault(), open()),
+        },
+        el("span", { class: "lead" }, el("span", { class: `dot sev-${f.severity}`, title: f.severity, role: "img", "aria-label": f.severity }), isMalware(f) ? biohazard() : f.kev ? flame() : null),
+        el(
+          "span",
+          { class: "body" },
+          el("span", { class: "title", text: f.title || f.rule || advId || "finding" }),
+          sub || marks.length || originBadge || hasFlow
+            ? el(
+                "span",
+                { class: "sub" },
+                sub ? el("span", { class: "sub-text", text: sub }) : null,
+                originBadge,
+                hasFlow
+                  ? el(
+                      "button",
+                      {
+                        class: "flow-toggle",
+                        title: flowOpen ? "Hide taint/provenance trace" : `Show ${f.codeFlow.length}-step trace`,
+                        onclick: (e) => {
+                          e.stopPropagation();
+                          if (flowOpen) expandedFlows.delete(flowKey);
+                          else expandedFlows.add(flowKey);
+                          render();
+                        },
+                      },
+                      icon(flowOpen ? "chevron-down" : "git-commit"),
+                      ` ${f.codeFlow.length} hops`,
+                    )
+                  : null,
+                marks.map(([name, cls, title]) => el("span", { class: `codicon codicon-${name} mark ${cls}`, title, "aria-label": title, role: "img" })),
+              )
+            : null,
+        ),
+        risky ? riskCells(f) : null,
+        f.webUrl
           ? el(
-              "span",
-              { class: "sub" },
-              sub ? el("span", { class: "sub-text", text: sub }) : null,
-              marks.map(([name, cls, title]) => el("span", { class: `codicon codicon-${name} mark ${cls}`, title, "aria-label": title, role: "img" })),
+              "button",
+              { class: "icon-btn row-action", title: "Open in hibou", onclick: (e) => (e.stopPropagation(), send({ type: "openWeb", url: f.webUrl })) },
+              icon("link-external"),
             )
           : null,
       ),
-      risky ? riskCells(f) : null,
-      el(
-        "button",
-        { class: "icon-btn row-action", title: "Open in hibou", onclick: (e) => (e.stopPropagation(), send({ type: "openWeb", url: f.webUrl })) },
-        icon("link-external"),
-      ),
+      flowOpen
+        ? el(
+            "div",
+            { class: "flow-steps" },
+            f.codeFlow.map((hop, idx) =>
+              el(
+                "button",
+                {
+                  class: "flow-step",
+                  title: `${hop.path}:${hop.line + 1}`,
+                  onclick: () => hop.uri && send({ type: "open", uri: hop.uri, line: hop.line, column: hop.column || 0 }),
+                },
+                el("span", { class: "flow-idx", text: `${idx + 1}.` }),
+                el("span", { class: "flow-loc", text: `${(hop.path || "").split("/").pop()}:${hop.line + 1}` }),
+                el("span", { class: "flow-msg", text: hop.message }),
+              ),
+            ),
+          )
+        : null,
     );
   }
 

@@ -1,0 +1,5 @@
+<idea-plugin>
+    <extensions defaultExtensionNs="com.intellij">
+        <checkinHandlerFactory implementation="com.hibouhq.hibou.ide.HibouSecretCheckinHandlerFactory"/>
+    </extensions>
+</idea-plugin>

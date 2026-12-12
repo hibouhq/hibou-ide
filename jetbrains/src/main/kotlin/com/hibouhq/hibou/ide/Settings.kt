@@ -21,13 +21,25 @@ import com.intellij.openapi.project.Project
 @State(name = "HibouSettings", storages = [Storage("hibou.xml")])
 class HibouSettings : SimplePersistentStateComponent<HibouSettings.S>(S()) {
     class S : BaseState() {
+        var mode by string("")
         var server by string("")
         var binaryPath by string("")
+        var fouinePath by string("")
+        var fouineAutoDownload by property(true)
+        var localAnalysisEnabled by property(true)
+        var includeWorktrees by property(false)
         var pollSeconds by property(120)
         var showSuppressed by property(false)
         var coverageEnabled by property(false)
-        // Consent to send staged diffs to the server's secret check (ADR-042 phase 3).
-        var secretCheckEnabled by property(false)
+        var localPresetsJson by string("[]")
+    }
+
+    fun effectiveMode(): String {
+        return when (state.mode?.trim()?.lowercase()) {
+            "local" -> "local"
+            "connected" -> "connected"
+            else -> if (!state.server.isNullOrBlank() || ServerUrl.resolve() != null) "connected" else ""
+        }
     }
 
     companion object {
