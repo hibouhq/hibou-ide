@@ -120,6 +120,12 @@
           "minimum": 30,
           "description": "How often to check hibou for a newer scan and gate verdict."
         },
+        "hibou.notifyPush": {
+          "type": "boolean",
+          "default": true,
+          "scope": "application",
+          "description": "In Connected Mode, notify Hibou of pushed branch names and commit IDs so it can check the forge sooner."
+        },
         "hibou.showSuppressed": {
           "type": "boolean",
           "default": false,

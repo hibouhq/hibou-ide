@@ -28,6 +28,7 @@ class HibouSettings : SimplePersistentStateComponent<HibouSettings.S>(S()) {
         var fouineAutoDownload by property(true)
         var localAnalysisEnabled by property(true)
         var includeWorktrees by property(false)
+        var notifyPush by property(true)
         var pollSeconds by property(120)
         var showSuppressed by property(false)
         var coverageEnabled by property(false)

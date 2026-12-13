@@ -233,6 +233,7 @@ class HibouConnectionProvider(private val project: Project) : OSProcessStreamCon
             "clientName" to runCatching { InetAddress.getLocalHost().hostName }.getOrDefault("IntelliJ"),
             "org" to p.org.orEmpty(),
             "repo" to p.repo.orEmpty(),
+            "notifyPush" to s.notifyPush,
             "pollSeconds" to s.pollSeconds,
             "showSuppressed" to s.showSuppressed,
             "localAnalysis" to s.localAnalysisEnabled,

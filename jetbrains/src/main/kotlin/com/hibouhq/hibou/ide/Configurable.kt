@@ -118,6 +118,11 @@ class HibouConfigurable(private val project: Project) : BoundConfigurable("hibou
             }
         }
         group("Findings") {
+            row {
+                checkBox("Notify Hibou after pushes in Connected Mode")
+                    .bindSelected({ app.notifyPush }, { app.notifyPush = it })
+                    .comment("Sends pushed branch names and commit IDs so Hibou can check the forge sooner.")
+            }
             row("Check for new scans every (seconds):") {
                 intTextField(30..86_400).bindIntText({ app.pollSeconds }, { app.pollSeconds = it })
             }
@@ -148,6 +153,7 @@ class HibouConfigurable(private val project: Project) : BoundConfigurable("hibou
         val prevFouineAuto = app.fouineAutoDownload
         val prevLocalAnalysis = app.localAnalysisEnabled
         val prevWorktrees = app.includeWorktrees
+        val prevNotifyPush = app.notifyPush
         val prevPoll = app.pollSeconds
         val prevSuppressed = app.showSuppressed
         val prevRescanMode = HibouSettings.get().effectiveRescanMode()
@@ -165,6 +171,7 @@ class HibouConfigurable(private val project: Project) : BoundConfigurable("hibou
                 prevFouineAuto != app.fouineAutoDownload ||
                 prevLocalAnalysis != app.localAnalysisEnabled ||
                 prevWorktrees != app.includeWorktrees ||
+                prevNotifyPush != app.notifyPush ||
                 prevPoll != app.pollSeconds ||
                 prevSuppressed != app.showSuppressed ||
                 prevOrg != proj.org.orEmpty() ||

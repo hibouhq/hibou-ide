@@ -136,6 +136,7 @@ class Extension {
             "hibou.includeWorktrees",
             "hibou.org",
             "hibou.repo",
+            "hibou.notifyPush",
             "hibou.pollSeconds",
             "hibou.showSuppressed",
             "hibou.secretCheck.enabled",
@@ -331,6 +332,7 @@ class Extension {
         clientName: os.hostname(),
         org: cfg.get<string>("org") ?? "",
         repo: cfg.get<string>("repo") ?? "",
+        notifyPush: cfg.get<boolean>("notifyPush") ?? true,
         pollSeconds: cfg.get<number>("pollSeconds") ?? 120,
         showSuppressed: cfg.get<boolean>("showSuppressed") ?? false,
         // Consent to send staged diffs is read from user settings only.

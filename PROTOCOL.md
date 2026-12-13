@@ -63,6 +63,7 @@ The client spawns `hibou lsp` with:
 | `clientId` | `hibou-vscode` \| `hibou-intellij` | device-login client (ADR-043) |
 | `clientName` | string | device name shown on the approval page |
 | `org`, `repo` | string | override git-remote detection (`provider/slug`, repo slug) |
+| `notifyPush` | bool | Connected Mode only, send pushed branch names and commit IDs to wake forge polling (default true) |
 | `pollSeconds` | number | server poll interval, minimum 30 |
 | `showSuppressed` | bool | also show suppressed and accepted findings |
 | `secretCheck` | bool | user consented to `hibou/secretCheck` |
