@@ -316,7 +316,7 @@ class HibouProjectService(private val project: Project) : Disposable {
         val params = JsonObject().apply {
             if (targetRoot.isNotEmpty()) addProperty("root", targetRoot)
             addProperty("scope", scope)
-            addProperty("includeUnstagedCount", true)
+            addProperty("includeUnchangedCount", true)
             if (!paths.isNullOrEmpty()) {
                 add("paths", JsonArray().apply { paths.forEach(::add) })
             }

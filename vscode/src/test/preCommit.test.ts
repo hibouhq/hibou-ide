@@ -45,19 +45,25 @@ function makeChanges(overrides: Partial<ChangesResult> = {}): ChangesResult {
 
 test("isBlockingChange respects secrets, secrets-and-critical, and off", () => {
   const secretFinding = makeFinding({ category: "secret", type: "secret", severity: "high", blocking: true });
-  const criticalSast = makeFinding({ category: "sast", severity: "critical", blocking: false });
+  const criticalSast = makeFinding({ category: "sast", severity: "critical", blocking: true });
+  const highSastBlockingFlag = makeFinding({ category: "sast", severity: "high", blocking: true });
   const mediumSast = makeFinding({ category: "sast", severity: "medium", blocking: false });
+  const depPolicy = makeFinding({ category: "dependency", type: "dependency", severity: "high", blocking: true });
 
   assert.equal(isBlockingChange(secretFinding, "secrets"), true);
   assert.equal(isBlockingChange(criticalSast, "secrets"), false);
+  assert.equal(isBlockingChange(highSastBlockingFlag, "secrets"), false);
   assert.equal(isBlockingChange(mediumSast, "secrets"), false);
+  assert.equal(isBlockingChange(depPolicy, "secrets"), true);
 
   assert.equal(isBlockingChange(secretFinding, "secrets-and-critical"), true);
   assert.equal(isBlockingChange(criticalSast, "secrets-and-critical"), true);
+  assert.equal(isBlockingChange(highSastBlockingFlag, "secrets-and-critical"), false);
   assert.equal(isBlockingChange(mediumSast, "secrets-and-critical"), false);
 
   assert.equal(isBlockingChange(secretFinding, "off"), false);
   assert.equal(isBlockingChange(criticalSast, "off"), false);
+  assert.equal(isBlockingChange(depPolicy, "off"), false);
 });
 
 test("formatPreCommitSummary distinguishes empty staged index with unstaged files from clean", () => {
@@ -236,7 +242,15 @@ test("panel.js renders Changes scope with 4-domain scorecard and diff action", (
         { domain: "secrets", state: "clean", added: 0, fixed: 0 },
         { domain: "dependencies", state: "not_evaluated", added: 0, fixed: 0 },
       ],
-      added: [makeFinding({ title: "New SQLi", ruleId: "H-GO-001", path: "app.go" })],
+      added: [
+        makeFinding({
+          title: "New SQLi",
+          ruleId: "H-GO-001",
+          path: "app.go",
+          range: { start: { line: 0, character: 0 }, end: { line: 0, character: 5 } },
+          baselineRange: { start: { line: 9, character: 0 }, end: { line: 9, character: 5 } },
+        }),
+      ],
       fixed: [makeFinding({ fingerprint: "fp-fixed", delta: "fixed", title: "Privileged container", ruleId: "H-K8S-001", path: "pod.yaml" })],
       unverified: [],
     }),
@@ -249,6 +263,8 @@ test("panel.js renders Changes scope with 4-domain scorecard and diff action", (
   assert.ok(texts.includes("Dependencies"));
   assert.ok(texts.includes("New SQLi"));
   assert.ok(texts.includes("Privileged container"));
+  assert.ok(texts.some((t) => t.includes("vs HEAD (abc1234)")), "expected baseRef (shortBase) header");
+  assert.ok(texts.includes("app.go:1"), "line 0 must not fall back to baselineRange line 10");
 
   const fixedRow = walkEls(app).find((e) => e.className.includes("changes-item") && collectTexts(e).includes("Privileged container"));
   assert.ok(fixedRow);

@@ -268,6 +268,7 @@ class HibouToolWindowFactory : ToolWindowFactory, DumbAware {
         var diffScope: String = HibouSettings.get().effectivePreCommitScope()
         var remoteFindings: List<JsonObject> = emptyList()
         var changesResult: JsonObject? = null
+        var changesRequestSeq = 0L
         var teamUserPresets: List<PresetItem> = emptyList()
         var currentPresetQuery: JsonObject = JsonObject()
         var renderedStatusVersion = -1L
@@ -365,10 +366,11 @@ class HibouToolWindowFactory : ToolWindowFactory, DumbAware {
                         else -> AllIcons.General.Information
                     }
                     append(f.str("title").ifEmpty { f.str("rule").ifEmpty { f.str("ruleId") } })
-                    val where = f.str("path").ifEmpty { f.str("component") }
+                    val where = f.str("path").ifEmpty { f.str("baselinePath").ifEmpty { f.str("component") } }
                     val line = f.obj("range")?.obj("start")?.get("line")?.asInt
+                        ?: f.obj("baselineRange")?.obj("start")?.get("line")?.asInt
                     if (where.isNotEmpty()) {
-                        append("  $where${if (f.str("uri").isNotEmpty() && line != null) ":${line + 1}" else ""}", SimpleTextAttributes.GRAYED_ATTRIBUTES)
+                        append("  $where${if (line != null && (f.str("uri").isNotEmpty() || viewScope == "changes")) ":${line + 1}" else ""}", SimpleTextAttributes.GRAYED_ATTRIBUTES)
                     }
                     if (f.str("provenance") == "local") {
                         append("  [Local]", SimpleTextAttributes.REGULAR_ITALIC_ATTRIBUTES)
@@ -473,6 +475,10 @@ class HibouToolWindowFactory : ToolWindowFactory, DumbAware {
                 }
                 "$label: $badge"
             }.orEmpty()
+            val baseRef = res.str("baseRef").ifEmpty { "HEAD" }
+            val baseCommit = res.str("baseCommit").take(7)
+            val baseLabel = if (baseCommit.isNotEmpty() && baseCommit != baseRef) "$baseRef ($baseCommit)" else baseRef
+            detailBanner.add(JBLabel("vs $baseLabel"))
             if (domains.isNotEmpty()) {
                 detailBanner.add(JBLabel(domains.joinToString("  ·  ")))
             }
@@ -521,9 +527,10 @@ class HibouToolWindowFactory : ToolWindowFactory, DumbAware {
 
         fun fetchChanges() {
             if (viewScope != "changes") return
+            val reqSeq = ++changesRequestSeq
             service.fetchChanges(diffScope, root = selectedRoot.ifEmpty { null }).thenAccept { res ->
                 ApplicationManager.getApplication().invokeLater {
-                    if (project.isDisposed) return@invokeLater
+                    if (project.isDisposed || reqSeq != changesRequestSeq) return@invokeLater
                     changesResult = res
                     if (viewScope == "changes") {
                         rebuildChangesList()

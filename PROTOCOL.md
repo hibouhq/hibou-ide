@@ -85,7 +85,7 @@ The client spawns `hibou lsp` with:
 | `hibou/presetDelete` | `{id, scope?: "user" \| "org", root?}` | `{ok: true}`; deletes a personal (or org-admin ADR-033) preset |
 | `hibou/refresh` | — | `Status[]` after re-querying hibou |
 | `hibou/rescanLocal` | `{root?}` | `Status[]` after re-running supervised local `fouine` analysis |
-| `hibou/changes` | `{root?, scope?: "uncommitted" \| "staged" \| "branch", baseRef?, defaultBranch?, paths?, allFiles?, includeUnstagedCount?}` | `ChangesResult` (ADR-069): pre-commit / branch delta combining local `fouine/changes` analysis with Connected Mode snapshot triage masking, `snap.Commit..HEAD` alignment, `history: true` secrets, and edited third-party findings under `unverified`. Never uploads uncommitted source code. |
+| `hibou/changes` | `{root?, scope?: "uncommitted" \| "staged" \| "branch", baseRef?, defaultBranch?, paths?, allFiles?, includeUnchangedCount?}` | `ChangesResult` (ADR-069): pre-commit / branch delta combining local `fouine/changes` analysis with Connected Mode snapshot triage masking, `snap.Commit..HEAD` alignment, `history: true` secrets, and edited third-party findings under `unverified`. Never uploads uncommitted source code. |
 | `hibou/login/start` | — | `{userCode, verificationUri, verificationUriComplete, expiresIn}`; error `-32901` = server predates device login |
 | `hibou/login/wait` | — | `{token, tokenName?, user?, expiresAt?, preset?}`; the client stores `token` |
 | `hibou/login/cancel` | — | — |
@@ -127,12 +127,12 @@ Optional `Status.local` (`LocalEngineStatus`): `{state, engine?, version?, ruleC
 `hibou/changes` (Connected Mode) and `fouine/changes` (Local Mode) share `ChangesResult` additively under `protocol: 1`. Clients check `capabilities.experimental.hibou.requests` (or `fouine.requests`) before calling, and ignore `-32601` gracefully on older binaries.
 
 **Request parameters:**
-`{root?, scope?: "uncommitted" | "staged" | "branch", baseRef?, defaultBranch?, paths?: string[], allFiles?: boolean, includeUnstagedCount?: boolean}` (default `scope`: `"uncommitted"`).
+`{root?, scope?: "uncommitted" | "staged" | "branch", baseRef?, defaultBranch?, paths?: string[], allFiles?: boolean, includeUnchangedCount?: boolean}` (default `scope`: `"uncommitted"`).
 
 **Result fields:**
 - `root`, `scope`, `baseRef`, `baseCommit?`, `headCommit?`
 - `changedFiles`: number of files analyzed in `scope`
-- `unstagedFiles?`: unstaged/untracked count when `includeUnstagedCount: true` (distinguishes `"Nothing staged yet (N unstaged files)"` from `"✓ Clean"`)
+- `unstagedFiles?`: unstaged/untracked file count returned for `staged` scope (distinguishes `"Nothing staged yet (N unstaged files)"` from `"✓ Clean"`)
 - `truncated?`: `true` when the diff exceeded the interactive 200-file / 8 MiB safety budget (unless `allFiles: true`)
 - `configModified?`: `true` when `.fouineignore`, `.hibou.yaml`, or `.hibou.yml` changed in `scope`
 - `stale?`: optional client/manual-mode indicator
@@ -187,7 +187,7 @@ code actions; `fouine`-specific extensions mirror the `hibou/*` pattern:
 | `fouine/status` | — | `LocalStatus` (`{root, state, engineVersion, ruleCount, indexedFiles, lastScanMs?, counts?, message?}`, `state` ∈ `starting`, `ready`, `error`) |
 | `fouine/findings` | `{uri?, query?}` | `{findings: PanelFinding[], error?}` using the shared `PanelFinding` schema with `origin: "local"` |
 | `fouine/rescan` | — | `LocalStatus` after re-scanning the workspace |
-| `fouine/changes` | `{root?, scope?: "uncommitted" \| "staged" \| "branch", baseRef?, defaultBranch?, paths?, allFiles?, includeUnstagedCount?}` | `ChangesResult` (ADR-069): baseline vs target delta for SAST, IaC, and Secrets using local `fouine` analysis only |
+| `fouine/changes` | `{root?, scope?: "uncommitted" \| "staged" \| "branch", baseRef?, defaultBranch?, paths?, allFiles?, includeUnchangedCount?}` | `ChangesResult` (ADR-069): baseline vs target delta for SAST, IaC, and Secrets using local `fouine` analysis only |
 
 ### Notifications (server → client)
 

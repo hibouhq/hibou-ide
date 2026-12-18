@@ -226,7 +226,7 @@ export class PreCommitTreeProvider implements vscode.TreeDataProvider<PreCommitN
       const root = this.activeRoot();
       const params: Record<string, unknown> = {
         scope: this._scope,
-        includeUnstagedCount: true,
+        includeUnchangedCount: true,
       };
       if (root) params.root = root;
       const res = await client.sendRequest<ChangesResult>(method, params, cts.token);

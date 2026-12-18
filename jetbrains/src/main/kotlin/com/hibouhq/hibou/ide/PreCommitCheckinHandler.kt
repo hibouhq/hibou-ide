@@ -4,6 +4,7 @@ import com.google.gson.JsonObject
 import com.intellij.notification.NotificationType
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.fileEditor.FileDocumentManager
+import com.intellij.openapi.progress.ProgressManager
 import com.intellij.openapi.ui.Messages
 import com.intellij.openapi.vcs.CheckinProjectPanel
 import com.intellij.openapi.vcs.changes.CommitContext
@@ -18,6 +19,7 @@ import java.awt.FlowLayout
 import java.nio.file.Path
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import javax.swing.JCheckBox
 import javax.swing.JComponent
 import javax.swing.JPanel
@@ -131,15 +133,31 @@ private class HibouPreCommitCheckinHandler(private val panel: CheckinProjectPane
         }
 
         val (scope, paths) = resolveQueryArgs()
-        val res = runCatching {
-            service.fetchChanges(scope, paths).get(3, TimeUnit.SECONDS)
-        }.onFailure {
+        val resRef = AtomicReference<JsonObject?>(null)
+        val fetchErrRef = AtomicReference<Throwable?>(null)
+        val fetchTask = {
+            runCatching {
+                service.fetchChanges(scope, paths).get(3, TimeUnit.SECONDS)
+            }.onSuccess { resRef.set(it) }.onFailure { fetchErrRef.set(it) }
+        }
+        if (app.isDispatchThread) {
+            ProgressManager.getInstance().runProcessWithProgressSynchronously(
+                { fetchTask() },
+                "Checking Changes with hibou…",
+                true,
+                project,
+            )
+        } else {
+            fetchTask()
+        }
+        if (fetchErrRef.get() != null) {
             notify(
                 project,
                 "hibou pre-commit check timed out or could not complete; proceeding without blocking.",
                 NotificationType.WARNING,
             )
-        }.getOrNull() ?: return ReturnResult.COMMIT
+        }
+        val res = resRef.get() ?: return ReturnResult.COMMIT
 
         val blockOn = HibouSettings.get().effectivePreCommitBlockOn()
         val added = res.getAsJsonArray("added")?.map { it.asJsonObject }.orEmpty()
@@ -209,9 +227,10 @@ internal fun isBlockingPreCommitFinding(f: JsonObject, blockOn: String): Boolean
     val sev = f.str("severity").lowercase()
     val blockingFlag = f.get("blocking")?.takeIf { it.isJsonPrimitive }?.asBoolean == true
     val isSecret = cat == "secret" || cat == "secrets"
+    val isPolicyRefusal = (cat == "dependency" || cat == "dependencies" || cat == "license" || cat == "licenses") && blockingFlag
     return when (blockOn) {
-        "secrets" -> isSecret || blockingFlag
-        "secrets-and-critical" -> isSecret || sev == "critical" || blockingFlag
-        else -> isSecret || blockingFlag
+        "secrets" -> isSecret || isPolicyRefusal
+        "secrets-and-critical" -> isSecret || sev == "critical" || isPolicyRefusal
+        else -> isSecret || isPolicyRefusal
     }
 }

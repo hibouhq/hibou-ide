@@ -337,10 +337,11 @@ export function isBlockingChange(finding: ChangeFinding, blockOn: PreCommitBlock
   const cat = (finding.category ?? finding.type ?? "").toLowerCase();
   const sev = (finding.severity ?? "").toLowerCase();
   const isSecret = cat === "secret" || cat === "secrets";
+  const isPolicyRefusal = (cat === "dependency" || cat === "dependencies" || cat === "license" || cat === "licenses") && finding.blocking === true;
   if (blockOn === "secrets") {
-    return isSecret || finding.blocking === true;
+    return isSecret || isPolicyRefusal;
   }
-  return isSecret || sev === "critical" || finding.blocking === true;
+  return isSecret || sev === "critical" || isPolicyRefusal;
 }
 
 export interface PreCommitSummaryView {

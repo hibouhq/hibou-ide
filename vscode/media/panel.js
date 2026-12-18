@@ -1378,6 +1378,17 @@
       );
     }
 
+    const shortBase = changesData.baseCommit ? changesData.baseCommit.slice(0, 7) : "";
+    const baseLabel = changesData.baseRef
+      ? shortBase && shortBase !== changesData.baseRef
+        ? `${changesData.baseRef} (${shortBase})`
+        : changesData.baseRef
+      : shortBase || "HEAD";
+    const metaLine = el("div", {
+      class: "changes-meta muted",
+      text: `vs ${baseLabel} · ${changesData.changedFiles || 0} changed file${changesData.changedFiles === 1 ? "" : "s"}`,
+    });
+
     const domainLabels = { code: "Code", iac: "IaC", secrets: "Secrets", dependencies: "Dependencies", licenses: "Licenses" };
     const domainList = (changesData.domains || []).filter((d) => d.domain !== "licenses" || d.state !== "not_evaluated");
     const scorecard = domainList.length
@@ -1428,7 +1439,13 @@
         { class: `changes-group changes-group-${kind}` },
         el("div", { class: "changes-group-head", text: `${title} (${items.length})` }),
         items.map((f) => {
-          const line = ((f.range && f.range.start && f.range.start.line) || (f.baselineRange && f.baselineRange.start && f.baselineRange.start.line) || 0) + 1;
+          const startLine =
+            f.range && f.range.start && typeof f.range.start.line === "number"
+              ? f.range.start.line
+              : f.baselineRange && f.baselineRange.start && typeof f.baselineRange.start.line === "number"
+                ? f.baselineRange.start.line
+                : 0;
+          const line = startLine + 1;
           const rel = f.path || f.baselinePath || "";
           const loc = rel ? `${rel}:${line}` : `L${line}`;
           const openTarget = () => {
@@ -1505,7 +1522,7 @@
           ? el("section", { class: "empty small" }, icon("check", "big ok"), el("div", { class: "muted", text: `✓ Clean (${changesData.changedFiles || 0} changed file${changesData.changedFiles === 1 ? "" : "s"} vs ${changesData.baseRef || "HEAD"})` }))
           : el("div", { class: "list" }, renderGroup("Added", "added", added), renderGroup("Fixed locally", "fixed", fixed), renderGroup("Changed, unverified", "unverified", unverified));
 
-    return el("section", { class: "changes-panel" }, header, scorecard, notices, listContent);
+    return el("section", { class: "changes-panel" }, header, metaLine, scorecard, notices, listContent);
   }
 
   function ago(iso) {
