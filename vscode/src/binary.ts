@@ -143,9 +143,9 @@ async function downloadVerifiedFouineRelease(
       const version = meta.tag_name?.trim() || "latest";
       const assets = meta.assets ?? [];
       const sumsAsset = assets.find((a) => a.name === "SHA256SUMS" || a.name === "SHA256SUMS.txt");
-      const binAsset = assets.find((a) => a.name === spec.archiveName) ?? assets.find((a) => a.name.includes(spec.targetTriple));
+      const binAsset = assets.find((a) => a.name === spec.assetName);
       if (!sumsAsset || !binAsset) {
-        throw new FouineSetupNeededError(`Latest fouine release (${version}) is missing ${spec.archiveName} or SHA256SUMS; set hibou.fouine.path.`);
+        throw new FouineSetupNeededError(`Latest fouine release (${version}) is missing ${spec.assetName} or SHA256SUMS; set hibou.fouine.path.`);
       }
 
       const sumsResp = await fetchWithTimeout(sumsAsset.browser_download_url, 15_000);
@@ -157,9 +157,9 @@ async function downloadVerifiedFouineRelease(
       const resp = await fetchWithTimeout(binAsset.browser_download_url, 300_000);
       if (!resp.ok) throw new FouineSetupNeededError(`fouine download returned HTTP ${resp.status}.`);
       const declared = Number(resp.headers.get("content-length") ?? "0");
-      if (declared > maxBinaryBytes) throw new FouineSetupNeededError("fouine archive is larger than expected.");
+      if (declared > maxBinaryBytes) throw new FouineSetupNeededError("fouine binary is larger than expected.");
       const data = new Uint8Array(await resp.arrayBuffer());
-      if (data.byteLength > maxBinaryBytes) throw new FouineSetupNeededError("fouine archive is larger than expected.");
+      if (data.byteLength > maxBinaryBytes) throw new FouineSetupNeededError("fouine binary is larger than expected.");
 
       const actual = sha256Hex(data);
       if (actual !== expected) {
@@ -167,42 +167,20 @@ async function downloadVerifiedFouineRelease(
       }
 
       const dir = path.join(fouineRoot, safeVersionDir(version));
-      const extractDir = path.join(fouineRoot, `.tmp-${process.pid}`);
-      await fs.rm(extractDir, { recursive: true, force: true });
-      await fs.mkdir(extractDir, { recursive: true });
       await fs.mkdir(dir, { recursive: true });
-
-      const archiveFile = path.join(extractDir, binAsset.name);
-      await fs.writeFile(archiveFile, data);
-      if (binAsset.name.endsWith(".tar.gz") || binAsset.name.endsWith(".tgz")) {
-        try {
-          await execFileAsync("tar", ["-xzf", archiveFile, "-C", extractDir], { timeout: 30_000 });
-        } catch (err) {
-          throw new FouineSetupNeededError(`Failed to extract ${binAsset.name}: ${err instanceof Error ? err.message : "tar error"}`);
-        }
-      } else if (binAsset.name.endsWith(".zip")) {
-        try {
-          if (process.platform === "win32") {
-            await execFileAsync("powershell", ["-NoProfile", "-Command", `Expand-Archive -Path '${archiveFile}' -DestinationPath '${extractDir}' -Force`], { timeout: 30_000 });
-          } else {
-            await execFileAsync("unzip", ["-o", archiveFile, "-d", extractDir], { timeout: 30_000 });
-          }
-        } catch {
-          throw new FouineSetupNeededError(`Failed to extract ${binAsset.name}`);
-        }
-      }
-
-      const extracted = await findBinaryRecursive(extractDir, spec.binaryName);
-      if (!extracted) {
-        await fs.rm(extractDir, { recursive: true, force: true });
-        throw new FouineSetupNeededError(`${binAsset.name} did not contain ${spec.binaryName}`);
-      }
       const target = path.join(dir, spec.binaryName);
       const tmp = `${target}.${process.pid}.tmp`;
-      await fs.copyFile(extracted, tmp);
-      await fs.chmod(tmp, 0o755);
-      await fs.rename(tmp, target);
-      await fs.rm(extractDir, { recursive: true, force: true });
+      try {
+        await fs.writeFile(tmp, data, { mode: 0o755 });
+        await fs.chmod(tmp, 0o755);
+        await fs.rename(tmp, target);
+      } finally {
+        await fs.rm(tmp, { force: true });
+      }
+      if (!(await verifyFouineLsp(target))) {
+        await fs.rm(target, { force: true });
+        throw new FouineSetupNeededError("Downloaded fouine binary failed 'fouine lsp --help' verification.");
+      }
       void pruneOldVersions(fouineRoot, path.basename(dir));
       return target;
     },
@@ -230,18 +208,6 @@ async function findOnPath(exeName: string): Promise<string | undefined> {
       if (st.isFile()) return cand;
     } catch {
       // not in this entry
-    }
-  }
-  return undefined;
-}
-
-async function findBinaryRecursive(dir: string, filename: string): Promise<string | undefined> {
-  for (const entry of await fs.readdir(dir, { withFileTypes: true })) {
-    const full = path.join(dir, entry.name);
-    if (entry.isFile() && entry.name === filename) return full;
-    if (entry.isDirectory()) {
-      const nested = await findBinaryRecursive(full, filename);
-      if (nested) return nested;
     }
   }
   return undefined;

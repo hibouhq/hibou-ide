@@ -20,10 +20,8 @@ export function fouineBinaryName(platform: string): string {
 }
 
 export interface FouineAssetSpec {
-  targetTriple: string;
-  archiveName: string;
+  assetName: string;
   binaryName: string;
-  archiveType: "tar.gz" | "zip";
 }
 
 /** GitHub release asset spec for `hibouhq/fouine` releases. */
@@ -31,40 +29,15 @@ export function fouineReleaseAsset(platform: string, arch: string): FouineAssetS
   const key = platformKey(platform, arch);
   switch (key) {
     case "linux/amd64":
-      return {
-        targetTriple: "x86_64-unknown-linux-musl",
-        archiveName: "fouine-x86_64-unknown-linux-musl.tar.gz",
-        binaryName: "fouine",
-        archiveType: "tar.gz",
-      };
+      return { assetName: "fouine-linux-amd64", binaryName: "fouine" };
     case "linux/arm64":
-      return {
-        targetTriple: "aarch64-unknown-linux-musl",
-        archiveName: "fouine-aarch64-unknown-linux-musl.tar.gz",
-        binaryName: "fouine",
-        archiveType: "tar.gz",
-      };
+      return { assetName: "fouine-linux-arm64", binaryName: "fouine" };
     case "darwin/amd64":
-      return {
-        targetTriple: "x86_64-apple-darwin",
-        archiveName: "fouine-x86_64-apple-darwin.tar.gz",
-        binaryName: "fouine",
-        archiveType: "tar.gz",
-      };
+      return { assetName: "fouine-darwin-amd64", binaryName: "fouine" };
     case "darwin/arm64":
-      return {
-        targetTriple: "aarch64-apple-darwin",
-        archiveName: "fouine-aarch64-apple-darwin.tar.gz",
-        binaryName: "fouine",
-        archiveType: "tar.gz",
-      };
+      return { assetName: "fouine-darwin-arm64", binaryName: "fouine" };
     case "windows/amd64":
-      return {
-        targetTriple: "x86_64-pc-windows-msvc",
-        archiveName: "fouine-x86_64-pc-windows-msvc.zip",
-        binaryName: "fouine.exe",
-        archiveType: "zip",
-      };
+      return { assetName: "fouine-windows-amd64.exe", binaryName: "fouine.exe" };
     default:
       return undefined;
   }

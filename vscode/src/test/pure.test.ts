@@ -41,33 +41,29 @@ test("platformKey maps Node platforms to the server's os/arch keys", () => {
 test("fouineReleaseAsset and parseSha256Sums resolve checksummed GitHub release assets", () => {
   const linux = fouineReleaseAsset("linux", "x64");
   assert.deepEqual(linux, {
-    targetTriple: "x86_64-unknown-linux-musl",
-    archiveName: "fouine-x86_64-unknown-linux-musl.tar.gz",
+    assetName: "fouine-linux-amd64",
     binaryName: "fouine",
-    archiveType: "tar.gz",
   });
   const win = fouineReleaseAsset("win32", "x64");
   assert.deepEqual(win, {
-    targetTriple: "x86_64-pc-windows-msvc",
-    archiveName: "fouine-x86_64-pc-windows-msvc.zip",
+    assetName: "fouine-windows-amd64.exe",
     binaryName: "fouine.exe",
-    archiveType: "zip",
   });
   assert.equal(fouineReleaseAsset("win32", "arm64"), undefined);
 
   const sums = [
-    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  fouine-x86_64-unknown-linux-musl.tar.gz",
-    "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210 *./fouine-x86_64-pc-windows-msvc.zip",
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  fouine-linux-amd64",
+    "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210 *./fouine-windows-amd64.exe",
   ].join("\n");
   assert.equal(
-    parseSha256Sums(sums, "fouine-x86_64-unknown-linux-musl.tar.gz"),
+    parseSha256Sums(sums, "fouine-linux-amd64"),
     "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
   );
   assert.equal(
-    parseSha256Sums(sums, "fouine-x86_64-pc-windows-msvc.zip"),
+    parseSha256Sums(sums, "fouine-windows-amd64.exe"),
     "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
   );
-  assert.equal(parseSha256Sums(sums, "other.tar.gz"), undefined);
+  assert.equal(parseSha256Sums(sums, "fouine-darwin-arm64"), undefined);
 });
 
 test("sha256Hex", () => {

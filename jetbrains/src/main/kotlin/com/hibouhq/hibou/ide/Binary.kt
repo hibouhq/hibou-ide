@@ -3,7 +3,6 @@ package com.hibouhq.hibou.ide
 import com.google.gson.JsonParser
 import com.intellij.openapi.application.PathManager
 import com.intellij.openapi.progress.ProgressManager
-import com.intellij.util.io.Decompressor
 import java.io.File
 import java.net.URI
 import java.net.http.HttpClient
@@ -19,10 +18,8 @@ import java.util.concurrent.TimeUnit
 class FouineSetupNeededException(message: String) : RuntimeException(message)
 
 data class FouineAssetSpec(
-    val targetTriple: String,
-    val archiveName: String,
+    val assetName: String,
     val binaryName: String,
-    val archiveType: String, // "tar.gz" or "zip"
 )
 
 /**
@@ -151,36 +148,11 @@ object HibouBinary {
 
     fun fouineReleaseAsset(osName: String, osArch: String): FouineAssetSpec? {
         return when (platformKey(osName, osArch)) {
-            "linux/amd64" -> FouineAssetSpec(
-                targetTriple = "x86_64-unknown-linux-musl",
-                archiveName = "fouine-x86_64-unknown-linux-musl.tar.gz",
-                binaryName = "fouine",
-                archiveType = "tar.gz",
-            )
-            "linux/arm64" -> FouineAssetSpec(
-                targetTriple = "aarch64-unknown-linux-musl",
-                archiveName = "fouine-aarch64-unknown-linux-musl.tar.gz",
-                binaryName = "fouine",
-                archiveType = "tar.gz",
-            )
-            "darwin/amd64" -> FouineAssetSpec(
-                targetTriple = "x86_64-apple-darwin",
-                archiveName = "fouine-x86_64-apple-darwin.tar.gz",
-                binaryName = "fouine",
-                archiveType = "tar.gz",
-            )
-            "darwin/arm64" -> FouineAssetSpec(
-                targetTriple = "aarch64-apple-darwin",
-                archiveName = "fouine-aarch64-apple-darwin.tar.gz",
-                binaryName = "fouine",
-                archiveType = "tar.gz",
-            )
-            "windows/amd64" -> FouineAssetSpec(
-                targetTriple = "x86_64-pc-windows-msvc",
-                archiveName = "fouine-x86_64-pc-windows-msvc.zip",
-                binaryName = "fouine.exe",
-                archiveType = "zip",
-            )
+            "linux/amd64" -> FouineAssetSpec(assetName = "fouine-linux-amd64", binaryName = "fouine")
+            "linux/arm64" -> FouineAssetSpec(assetName = "fouine-linux-arm64", binaryName = "fouine")
+            "darwin/amd64" -> FouineAssetSpec(assetName = "fouine-darwin-amd64", binaryName = "fouine")
+            "darwin/arm64" -> FouineAssetSpec(assetName = "fouine-darwin-arm64", binaryName = "fouine")
+            "windows/amd64" -> FouineAssetSpec(assetName = "fouine-windows-amd64.exe", binaryName = "fouine.exe")
             else -> null
         }
     }
@@ -265,62 +237,46 @@ object FouineBinary {
             throw FouineSetupNeededException("Unexpected GitHub release response (missing tag_name).")
         }
         val assets = root.getAsJsonArray("assets") ?: throw FouineSetupNeededException("No release assets published for Fouine $tag.")
-        var archiveUrl: String? = null
+        var binaryUrl: String? = null
         var sumsUrl: String? = null
         for (el in assets) {
             val obj = el.asJsonObject
             when (obj.str("name")) {
-                spec.archiveName -> archiveUrl = obj.str("browser_download_url")
+                spec.assetName -> binaryUrl = obj.str("browser_download_url")
                 "SHA256SUMS", "sha256sums.txt" -> sumsUrl = obj.str("browser_download_url")
             }
         }
-        if (archiveUrl.isNullOrEmpty() || sumsUrl.isNullOrEmpty()) {
-            throw FouineSetupNeededException("Fouine release $tag does not include ${spec.archiveName} and SHA256SUMS.")
+        if (binaryUrl.isNullOrEmpty() || sumsUrl.isNullOrEmpty()) {
+            throw FouineSetupNeededException("Fouine release $tag does not include ${spec.assetName} and SHA256SUMS.")
         }
 
         val sumsBody = HibouBinary.get(sumsUrl, Duration.ofSeconds(15)).toString(Charsets.UTF_8)
-        val expectedHash = HibouBinary.parseSha256Sums(sumsBody, spec.archiveName)
-            ?: throw FouineSetupNeededException("SHA256SUMS in Fouine $tag has no entry for ${spec.archiveName}.")
+        val expectedHash = HibouBinary.parseSha256Sums(sumsBody, spec.assetName)
+            ?: throw FouineSetupNeededException("SHA256SUMS in Fouine $tag has no entry for ${spec.assetName}.")
 
-        val archiveBytes = HibouBinary.get(archiveUrl, Duration.ofMinutes(3))
-        val actualHash = HibouBinary.sha256Hex(archiveBytes)
+        val binaryBytes = HibouBinary.get(binaryUrl, Duration.ofMinutes(3))
+        val actualHash = HibouBinary.sha256Hex(binaryBytes)
         if (actualHash != expectedHash) {
-            throw FouineSetupNeededException("Downloaded Fouine archive checksum $actualHash did not match SHA256SUMS ($expectedHash); not running it.")
+            throw FouineSetupNeededException("Downloaded Fouine binary checksum $actualHash did not match SHA256SUMS ($expectedHash); not running it.")
         }
 
         val destDir = cacheRoot.resolve(HibouBinary.safeVersionDir(tag))
         val target = destDir.resolve(spec.binaryName)
-        val staging = Files.createTempDirectory("fouine-extract-")
+        Files.createDirectories(destDir)
+        val tmp = Files.createTempFile(destDir, "fouine", ".tmp")
         try {
-            val archiveFile = staging.resolve(spec.archiveName)
-            Files.write(archiveFile, archiveBytes)
-            val extractDir = staging.resolve("out")
-            Files.createDirectories(extractDir)
-            if (spec.archiveType == "tar.gz") {
-                Decompressor.Tar(archiveFile).extract(extractDir)
-            } else {
-                Decompressor.Zip(archiveFile).extract(extractDir)
-            }
-            val extractedBin = Files.walk(extractDir).use { stream ->
-                stream.filter { Files.isRegularFile(it) && it.fileName.toString() == spec.binaryName }
-                    .findFirst()
-                    .orElse(null)
-            } ?: throw FouineSetupNeededException("Extracted archive ${spec.archiveName} did not contain ${spec.binaryName}.")
-
-            Files.createDirectories(destDir)
-            val tmp = Files.createTempFile(destDir, "fouine", ".tmp")
-            Files.copy(extractedBin, tmp, StandardCopyOption.REPLACE_EXISTING)
+            Files.write(tmp, binaryBytes)
             tmp.toFile().setExecutable(true, true)
             Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
-            HibouBinary.pruneOtherVersions(destDir)
-            if (!verifyFouineLsp(target)) {
-                Files.deleteIfExists(target)
-                throw FouineSetupNeededException("Downloaded Fouine binary failed `fouine lsp --help` verification.")
-            }
-            return target
         } finally {
-            staging.toFile().deleteRecursively()
+            Files.deleteIfExists(tmp)
         }
+        if (!verifyFouineLsp(target)) {
+            Files.deleteIfExists(target)
+            throw FouineSetupNeededException("Downloaded Fouine binary failed `fouine lsp --help` verification.")
+        }
+        HibouBinary.pruneOtherVersions(destDir)
+        return target
     }
 
     private fun findOnPath(binName: String): Path? {

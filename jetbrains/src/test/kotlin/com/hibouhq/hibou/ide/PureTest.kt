@@ -25,26 +25,26 @@ class PureTest {
     @Test
     fun fouineReleaseAssetsAndChecksums() {
         val linux = HibouBinary.fouineReleaseAsset("Linux", "amd64")
-        assertEquals("fouine-x86_64-unknown-linux-musl.tar.gz", linux?.archiveName)
-        assertEquals("tar.gz", linux?.archiveType)
+        assertEquals("fouine-linux-amd64", linux?.assetName)
+        assertEquals("fouine", linux?.binaryName)
         val win = HibouBinary.fouineReleaseAsset("Windows 11", "x86_64")
-        assertEquals("fouine-x86_64-pc-windows-msvc.zip", win?.archiveName)
-        assertEquals("zip", win?.archiveType)
+        assertEquals("fouine-windows-amd64.exe", win?.assetName)
+        assertEquals("fouine.exe", win?.binaryName)
         assertNull(HibouBinary.fouineReleaseAsset("Windows 11", "arm64"))
 
         val sums = """
-            0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  fouine-x86_64-unknown-linux-musl.tar.gz
-            fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210 *./fouine-x86_64-pc-windows-msvc.zip
+            0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  fouine-linux-amd64
+            fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210 *./fouine-windows-amd64.exe
         """.trimIndent()
         assertEquals(
             "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-            HibouBinary.parseSha256Sums(sums, "fouine-x86_64-unknown-linux-musl.tar.gz"),
+            HibouBinary.parseSha256Sums(sums, "fouine-linux-amd64"),
         )
         assertEquals(
             "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
-            HibouBinary.parseSha256Sums(sums, "fouine-x86_64-pc-windows-msvc.zip"),
+            HibouBinary.parseSha256Sums(sums, "fouine-windows-amd64.exe"),
         )
-        assertNull(HibouBinary.parseSha256Sums(sums, "missing.tar.gz"))
+        assertNull(HibouBinary.parseSha256Sums(sums, "fouine-darwin-arm64"))
     }
 
     @Test
