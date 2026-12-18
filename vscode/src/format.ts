@@ -271,3 +271,156 @@ export function statusForPath(statuses: Status[], fsPath: string | undefined): S
   }
   return ordered[0];
 }
+
+export type DiffScope = "uncommitted" | "staged" | "branch";
+export type PreCommitBlockOn = "secrets" | "secrets-and-critical" | "off";
+
+export interface DomainSummary {
+  domain: "code" | "iac" | "secrets" | "dependencies" | "licenses";
+  state: "clean" | "added" | "fixed" | "unverified" | "not_evaluated" | "stale";
+  added: number;
+  fixed: number;
+  note?: string;
+}
+
+export interface ChangeFinding {
+  fingerprint: string;
+  matchBasedId?: string;
+  root?: string;
+  title: string;
+  severity: string;
+  status: string;
+  accepted: boolean;
+  type: string;
+  category?: "sast" | "iac" | "dependency" | "secret" | "license";
+  origin?: "server" | "local" | "merged";
+  rule?: string;
+  ruleId?: string;
+  scanner?: string;
+  path?: string;
+  uri?: string;
+  range: { start: { line: number; character: number }; end: { line: number; character: number } };
+  baselinePath?: string;
+  baselineRange?: { start: { line: number; character: number }; end: { line: number; character: number } };
+  delta: "added" | "fixed" | "unverified";
+  confidence: "verified_local" | "preview" | "unverified";
+  resolution?: "removed" | "suppressed" | "file_deleted" | "excluded_by_modified_config";
+  reason?: string;
+  blocking: boolean;
+  webUrl?: string;
+  edited?: boolean;
+  history?: boolean;
+  commit?: string;
+}
+
+export interface ChangesResult {
+  root: string;
+  scope: DiffScope;
+  baseRef: string;
+  baseCommit?: string;
+  headCommit?: string;
+  changedFiles: number;
+  unstagedFiles?: number;
+  truncated?: boolean;
+  configModified?: boolean;
+  stale?: boolean;
+  error?: string;
+  domains: DomainSummary[];
+  added: ChangeFinding[];
+  fixed: ChangeFinding[];
+  unverified: ChangeFinding[];
+  warnings?: string[];
+}
+
+export function isBlockingChange(finding: ChangeFinding, blockOn: PreCommitBlockOn): boolean {
+  if (blockOn === "off") return false;
+  const cat = (finding.category ?? finding.type ?? "").toLowerCase();
+  const sev = (finding.severity ?? "").toLowerCase();
+  const isSecret = cat === "secret" || cat === "secrets";
+  if (blockOn === "secrets") {
+    return isSecret || finding.blocking === true;
+  }
+  return isSecret || sev === "critical" || finding.blocking === true;
+}
+
+export interface PreCommitSummaryView {
+  title: string;
+  badgeCount: number;
+  badgeTooltip: string;
+  emptyMessage?: string;
+}
+
+export function formatPreCommitSummary(res: ChangesResult | undefined, manualDirty: boolean): PreCommitSummaryView {
+  if (manualDirty) {
+    return {
+      title: "Outdated — click Refresh to rescan",
+      badgeCount: 0,
+      badgeTooltip: "Manual rescan mode: edits pending rescan",
+      emptyMessage: "Outdated in Manual mode — click Refresh to rescan changes.",
+    };
+  }
+  if (!res) {
+    return {
+      title: "Loading…",
+      badgeCount: 0,
+      badgeTooltip: "Checking local changes…",
+    };
+  }
+  if (res.scope === "staged" && res.changedFiles === 0) {
+    const unstaged = res.unstagedFiles ?? 0;
+    const emptyMessage =
+      unstaged > 0
+        ? `Nothing staged yet (${unstaged} unstaged ${unstaged === 1 ? "file" : "files"})`
+        : "Nothing staged yet";
+    return {
+      title: emptyMessage,
+      badgeCount: 0,
+      badgeTooltip: emptyMessage,
+      emptyMessage,
+    };
+  }
+  const added = res.added.length;
+  const fixed = res.fixed.length;
+  const unverified = res.unverified.length;
+  if (added === 0 && fixed === 0 && unverified === 0 && !res.configModified) {
+    return {
+      title: "✓ Clean",
+      badgeCount: 0,
+      badgeTooltip: "No new findings introduced in this diff",
+      emptyMessage: "✓ Clean — no new findings in these changes",
+    };
+  }
+  const parts: string[] = [];
+  if (added > 0) parts.push(`+${added} added`);
+  if (fixed > 0) parts.push(`✓${fixed} fixed`);
+  if (unverified > 0) parts.push(`~${unverified} unverified`);
+  const summary = parts.length > 0 ? parts.join(" · ") : "✓ Clean";
+  return {
+    title: summary,
+    badgeCount: added,
+    badgeTooltip: added > 0 ? `${added} new finding${added === 1 ? "" : "s"} in changes` : summary,
+  };
+}
+
+export function statusBarWithDelta(base: StatusBarView, res: ChangesResult | undefined, blockOn: PreCommitBlockOn): StatusBarView {
+  if (!res || (res.added.length === 0 && res.fixed.length === 0)) {
+    return base;
+  }
+  const deltaParts = [`Δ +${res.added.length}`];
+  if (res.fixed.length > 0) {
+    deltaParts.push(`✓${res.fixed.length}`);
+  }
+  const hasBlocking = res.added.some((f) => isBlockingChange(f, blockOn));
+  const deltaSummary = [
+    `Changes (${res.scope} vs ${res.baseRef}): +${res.added.length} added`,
+    res.fixed.length > 0 ? `${res.fixed.length} fixed locally` : "",
+    res.unverified.length > 0 ? `${res.unverified.length} unverified` : "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  return {
+    text: `${base.text} · ${deltaParts.join(" · ")}`,
+    tooltip: base.tooltip ? `${base.tooltip}\n${deltaSummary}` : deltaSummary,
+    warning: base.warning || hasBlocking,
+  };
+}

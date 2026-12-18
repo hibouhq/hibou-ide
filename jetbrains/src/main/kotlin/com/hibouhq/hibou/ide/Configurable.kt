@@ -134,6 +134,66 @@ class HibouConfigurable(private val project: Project) : BoundConfigurable("hibou
                     .comment("The hibou server reads the file from your forge to answer.")
             }
         }
+        group("Pre-Commit Check") {
+            row {
+                checkBox("Enable pre-commit delta check before Git commits").bindSelected(
+                    { app.preCommitEnabled },
+                    { app.preCommitEnabled = it },
+                ).comment("Runs local Fouine delta analysis (plus server triage in Connected Mode) during commit.")
+            }
+            row("Default diff scope:") {
+                comboBox(
+                    listOf("uncommitted", "staged", "branch"),
+                    renderer = object : DefaultListCellRenderer() {
+                        override fun getListCellRendererComponent(
+                            list: JList<*>?,
+                            value: Any?,
+                            index: Int,
+                            isSelected: Boolean,
+                            cellHasFocus: Boolean,
+                        ) = super.getListCellRendererComponent(list, value, index, isSelected, cellHasFocus).apply {
+                            text = when (value) {
+                                "staged" -> "Staged (index vs HEAD)"
+                                "branch" -> "Branch (vs merge-base)"
+                                else -> "Uncommitted (working tree vs HEAD)"
+                            }
+                        }
+                    },
+                ).bindItem(
+                    { HibouSettings.get().effectivePreCommitScope() },
+                    { app.preCommitDefaultScope = it ?: "uncommitted" },
+                )
+            }
+            row("Block commit on:") {
+                comboBox(
+                    listOf("secrets", "secrets-and-critical", "off"),
+                    renderer = object : DefaultListCellRenderer() {
+                        override fun getListCellRendererComponent(
+                            list: JList<*>?,
+                            value: Any?,
+                            index: Int,
+                            isSelected: Boolean,
+                            cellHasFocus: Boolean,
+                        ) = super.getListCellRendererComponent(list, value, index, isSelected, cellHasFocus).apply {
+                            text = when (value) {
+                                "secrets-and-critical" -> "Secrets & Critical findings"
+                                "off" -> "Off (advisory only)"
+                                else -> "Secrets (recommended)"
+                            }
+                        }
+                    },
+                ).bindItem(
+                    { HibouSettings.get().effectivePreCommitBlockOn() },
+                    { app.preCommitBlockOn = it ?: "secrets" },
+                )
+            }
+            row {
+                checkBox("Check dependency manifest changes in Connected Mode").bindSelected(
+                    { app.preCommitCheckDependencies },
+                    { app.preCommitCheckDependencies = it },
+                )
+            }
+        }
         group("This Project") {
             row("Org (provider/slug):") {
                 textField().bindText({ proj.org.orEmpty() }, { proj.org = it.trim() })

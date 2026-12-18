@@ -34,6 +34,22 @@ class HibouSettings : SimplePersistentStateComponent<HibouSettings.S>(S()) {
         var coverageEnabled by property(false)
         var rescanMode by string("auto")
         var localPresetsJson by string("[]")
+        var preCommitEnabled by property(true)
+        var preCommitDefaultScope by string("uncommitted")
+        var preCommitBlockOn by string("secrets")
+        var preCommitCheckDependencies by property(true)
+    }
+
+    fun effectivePreCommitScope(): String = when (state.preCommitDefaultScope?.trim()?.lowercase()) {
+        "staged" -> "staged"
+        "branch" -> "branch"
+        else -> "uncommitted"
+    }
+
+    fun effectivePreCommitBlockOn(): String = when (state.preCommitBlockOn?.trim()?.lowercase()) {
+        "secrets-and-critical" -> "secrets-and-critical"
+        "off" -> "off"
+        else -> "secrets"
     }
 
     fun effectiveRescanMode(): String =

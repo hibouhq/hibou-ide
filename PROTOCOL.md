@@ -85,6 +85,7 @@ The client spawns `hibou lsp` with:
 | `hibou/presetDelete` | `{id, scope?: "user" \| "org", root?}` | `{ok: true}`; deletes a personal (or org-admin ADR-033) preset |
 | `hibou/refresh` | — | `Status[]` after re-querying hibou |
 | `hibou/rescanLocal` | `{root?}` | `Status[]` after re-running supervised local `fouine` analysis |
+| `hibou/changes` | `{root?, scope?: "uncommitted" \| "staged" \| "branch", baseRef?, defaultBranch?, paths?, allFiles?, includeUnstagedCount?}` | `ChangesResult` (ADR-069): pre-commit / branch delta combining local `fouine/changes` analysis with Connected Mode snapshot triage masking, `snap.Commit..HEAD` alignment, `history: true` secrets, and edited third-party findings under `unverified`. Never uploads uncommitted source code. |
 | `hibou/login/start` | — | `{userCode, verificationUri, verificationUriComplete, expiresIn}`; error `-32901` = server predates device login |
 | `hibou/login/wait` | — | `{token, tokenName?, user?, expiresAt?, preset?}`; the client stores `token` |
 | `hibou/login/cancel` | — | — |
@@ -121,6 +122,24 @@ Optional `Status` worktree/primacy fields: `isPrimary` (true when `root` is a to
 
 Optional `Status.local` (`LocalEngineStatus`): `{state, engine?, version?, ruleCount?, indexedFiles?, lastScanMs?, message?, counts?}`, with `state` ∈ `disabled`, `starting`, `ready`, `error`. Reporting `local` separately allows `Status.state` to remain accurate (`signedOut`, `untracked`, `noSnapshot`, `error`, `ready`) while keeping local analysis active with a calm banner.
 
+### Pre-Commit & Branch Delta Schema (`ChangesResult`)
+
+`hibou/changes` (Connected Mode) and `fouine/changes` (Local Mode) share `ChangesResult` additively under `protocol: 1`. Clients check `capabilities.experimental.hibou.requests` (or `fouine.requests`) before calling, and ignore `-32601` gracefully on older binaries.
+
+**Request parameters:**
+`{root?, scope?: "uncommitted" | "staged" | "branch", baseRef?, defaultBranch?, paths?: string[], allFiles?: boolean, includeUnstagedCount?: boolean}` (default `scope`: `"uncommitted"`).
+
+**Result fields:**
+- `root`, `scope`, `baseRef`, `baseCommit?`, `headCommit?`
+- `changedFiles`: number of files analyzed in `scope`
+- `unstagedFiles?`: unstaged/untracked count when `includeUnstagedCount: true` (distinguishes `"Nothing staged yet (N unstaged files)"` from `"✓ Clean"`)
+- `truncated?`: `true` when the diff exceeded the interactive 200-file / 8 MiB safety budget (unless `allFiles: true`)
+- `configModified?`: `true` when `.fouineignore`, `.hibou.yaml`, or `.hibou.yml` changed in `scope`
+- `stale?`: optional client/manual-mode indicator
+- `domains`: `DomainSummary[]` where each entry is `{domain: "code" | "iac" | "secrets" | "dependencies" | "licenses", state: "clean" | "added" | "fixed" | "unverified" | "not_evaluated" | "stale", added, fixed, note?}`
+- `added`, `fixed`, `unverified`: sorted `ChangeFinding[]` (extends `PanelFinding` with `delta: "added" | "fixed" | "unverified"`, `confidence: "verified_local" | "preview" | "unverified"`, `baselinePath?`, `baselineRange?`, `resolution?: "removed" | "suppressed" | "file_deleted" | "excluded_by_modified_config"`, `reason?`, `blocking: boolean`)
+- `warnings?`: optional diagnostic strings
+
 ## Client-side commands
 
 Code actions may carry commands the server does not advertise in
@@ -152,7 +171,7 @@ code actions; `fouine`-specific extensions mirror the `hibou/*` pattern:
     "experimental": {
       "fouine": {
         "protocol": 1,
-        "requests": ["fouine/status", "fouine/findings", "fouine/rescan"],
+        "requests": ["fouine/status", "fouine/findings", "fouine/rescan", "fouine/changes"],
         "engineVersion": "0.1.0",
         "ruleCount": 123
       }
@@ -168,6 +187,7 @@ code actions; `fouine`-specific extensions mirror the `hibou/*` pattern:
 | `fouine/status` | — | `LocalStatus` (`{root, state, engineVersion, ruleCount, indexedFiles, lastScanMs?, counts?, message?}`, `state` ∈ `starting`, `ready`, `error`) |
 | `fouine/findings` | `{uri?, query?}` | `{findings: PanelFinding[], error?}` using the shared `PanelFinding` schema with `origin: "local"` |
 | `fouine/rescan` | — | `LocalStatus` after re-scanning the workspace |
+| `fouine/changes` | `{root?, scope?: "uncommitted" \| "staged" \| "branch", baseRef?, defaultBranch?, paths?, allFiles?, includeUnstagedCount?}` | `ChangesResult` (ADR-069): baseline vs target delta for SAST, IaC, and Secrets using local `fouine` analysis only |
 
 ### Notifications (server → client)
 

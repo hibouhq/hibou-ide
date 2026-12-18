@@ -36,7 +36,6 @@ import com.intellij.ui.ColoredListCellRenderer
 import com.intellij.ui.JBColor
 import com.intellij.ui.SearchTextField
 import com.intellij.ui.SimpleTextAttributes
-import com.intellij.ui.components.JBCheckBox
 import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.JBList
 import com.intellij.ui.components.JBScrollPane
@@ -265,7 +264,10 @@ class HibouToolWindowFactory : ToolWindowFactory, DumbAware {
         var selectedRoot: String = ""
         var activeTab: String = "all" // all | high | secrets | suppressed
         var groupBy: String = "file" // file | severity | rule
+        var viewScope: String = "workspace" // changes | workspace | file
+        var diffScope: String = HibouSettings.get().effectivePreCommitScope()
         var remoteFindings: List<JsonObject> = emptyList()
+        var changesResult: JsonObject? = null
         var teamUserPresets: List<PresetItem> = emptyList()
         var currentPresetQuery: JsonObject = JsonObject()
         var renderedStatusVersion = -1L
@@ -313,8 +315,27 @@ class HibouToolWindowFactory : ToolWindowFactory, DumbAware {
         val searchField = SearchTextField(false)
         val tabCombo = ComboBox(arrayOf("All", "Critical & High", "Secrets", "Suppressed"))
         val groupCombo = ComboBox(arrayOf("Group: File", "Group: Severity", "Group: Rule"))
-        val currentFileCheck = JBCheckBox("Current File", false)
         val presetsBtn = JButton("Presets ▾")
+        val changesScopeBtn = JToggleButton("Changes")
+        val workspaceScopeBtn = JToggleButton("Workspace", true)
+        val currentFileScopeBtn = JToggleButton("Current File")
+        ButtonGroup().apply {
+            add(changesScopeBtn)
+            add(workspaceScopeBtn)
+            add(currentFileScopeBtn)
+        }
+        val diffScopeCombo = ComboBox(arrayOf("Uncommitted", "Staged", "Branch")).apply {
+            selectedIndex = when (diffScope) {
+                "staged" -> 1
+                "branch" -> 2
+                else -> 0
+            }
+            isVisible = false
+        }
+        val refreshChangesBtn = JButton(AllIcons.Actions.Refresh).apply {
+            toolTipText = "Refresh pre-commit changes"
+            isVisible = false
+        }
 
         val listModel = DefaultListModel<FindingRow>()
         val list = JBList(listModel).apply {
@@ -408,8 +429,115 @@ class HibouToolWindowFactory : ToolWindowFactory, DumbAware {
             detailBanner.repaint()
         }
 
+        fun updateScopeControls() {
+            val isChanges = viewScope == "changes"
+            searchField.isVisible = !isChanges
+            tabCombo.isVisible = !isChanges
+            groupCombo.isVisible = !isChanges
+            presetsBtn.isVisible = !isChanges
+            diffScopeCombo.isVisible = isChanges
+            refreshChangesBtn.isVisible = isChanges
+        }
+
+        fun rebuildChangesList() {
+            listModel.clear()
+            detailBanner.removeAll()
+            val res = changesResult
+            if (res == null) {
+                list.emptyText.text = "Checking local changes…"
+                detailBanner.isVisible = false
+                detailBanner.revalidate()
+                return
+            }
+
+            val domains = res.getAsJsonArray("domains")?.mapNotNull { el ->
+                val o = el.takeIf { it.isJsonObject }?.asJsonObject ?: return@mapNotNull null
+                val dom = o.str("domain")
+                val state = o.str("state")
+                if (dom == "licenses" && state == "not_evaluated") return@mapNotNull null
+                val label = when (dom) {
+                    "code" -> "Code"
+                    "iac" -> "IaC"
+                    "secrets" -> "Secrets"
+                    "dependencies" -> "Deps"
+                    "licenses" -> "Licenses"
+                    else -> dom
+                }
+                val badge = when (state) {
+                    "added" -> "+${o.get("added")?.asInt ?: 0}"
+                    "fixed" -> "✓${o.get("fixed")?.asInt ?: 0}"
+                    "unverified" -> "~unverified"
+                    "not_evaluated" -> "n/a"
+                    "stale" -> "outdated"
+                    else -> "✓"
+                }
+                "$label: $badge"
+            }.orEmpty()
+            if (domains.isNotEmpty()) {
+                detailBanner.add(JBLabel(domains.joinToString("  ·  ")))
+            }
+            if (res.get("configModified")?.takeIf { it.isJsonPrimitive }?.asBoolean == true) {
+                detailBanner.add(JBLabel("⚠ Security config modified — excluded findings marked unverified", AllIcons.General.Warning, SwingConstants.LEFT))
+            }
+            if (res.get("truncated")?.takeIf { it.isJsonPrimitive }?.asBoolean == true) {
+                detailBanner.add(JBLabel("Diff exceeds 200 files / 8 MiB — showing prioritized subset"))
+            }
+            detailBanner.isVisible = detailBanner.componentCount > 0
+            detailBanner.revalidate()
+            detailBanner.repaint()
+
+            val added = res.getAsJsonArray("added")?.mapNotNull { it.takeIf { e -> e.isJsonObject }?.asJsonObject }.orEmpty()
+            val fixed = res.getAsJsonArray("fixed")?.mapNotNull { it.takeIf { e -> e.isJsonObject }?.asJsonObject }.orEmpty()
+            val unverified = res.getAsJsonArray("unverified")?.mapNotNull { it.takeIf { e -> e.isJsonObject }?.asJsonObject }.orEmpty()
+
+            if (added.isEmpty() && fixed.isEmpty() && unverified.isEmpty()) {
+                val resScope = res.str("scope").ifEmpty { diffScope }
+                val changedFiles = res.get("changedFiles")?.takeIf { it.isJsonPrimitive }?.asInt ?: 0
+                val unstagedFiles = res.get("unstagedFiles")?.takeIf { it.isJsonPrimitive }?.asInt ?: 0
+                list.emptyText.text = when {
+                    resScope == "staged" && changedFiles == 0 && unstagedFiles > 0 ->
+                        "Nothing staged yet ($unstagedFiles unstaged ${if (unstagedFiles == 1) "file" else "files"})"
+                    resScope == "staged" && changedFiles == 0 ->
+                        "Nothing staged yet"
+                    else ->
+                        "✓ Clean ($changedFiles changed ${if (changedFiles == 1) "file" else "files"})"
+                }
+                return
+            }
+
+            if (added.isNotEmpty()) {
+                listModel.addElement(FindingRow(header = "Added", count = added.size))
+                added.forEach { listModel.addElement(FindingRow(finding = it)) }
+            }
+            if (fixed.isNotEmpty()) {
+                listModel.addElement(FindingRow(header = "Fixed locally", count = fixed.size))
+                fixed.forEach { listModel.addElement(FindingRow(finding = it)) }
+            }
+            if (unverified.isNotEmpty()) {
+                listModel.addElement(FindingRow(header = "Changed, unverified", count = unverified.size))
+                unverified.forEach { listModel.addElement(FindingRow(finding = it)) }
+            }
+        }
+
+        fun fetchChanges() {
+            if (viewScope != "changes") return
+            service.fetchChanges(diffScope, root = selectedRoot.ifEmpty { null }).thenAccept { res ->
+                ApplicationManager.getApplication().invokeLater {
+                    if (project.isDisposed) return@invokeLater
+                    changesResult = res
+                    if (viewScope == "changes") {
+                        rebuildChangesList()
+                    }
+                }
+            }
+        }
+
         fun rebuildList() {
-            val activeFile = if (currentFileCheck.isSelected) {
+            if (viewScope == "changes") {
+                rebuildChangesList()
+                return
+            }
+            val activeFile = if (viewScope == "file") {
                 FileEditorManager.getInstance(project).selectedFiles.firstOrNull()?.path?.replace('\\', '/')?.lowercase()
             } else null
             val queryText = searchField.text.trim().lowercase()
@@ -615,6 +743,7 @@ class HibouToolWindowFactory : ToolWindowFactory, DumbAware {
             if (sel.root != selectedRoot) {
                 selectedRoot = sel.root
                 fetchFindings()
+                fetchChanges()
                 refreshPresetsMenu()
             }
         }
@@ -635,7 +764,31 @@ class HibouToolWindowFactory : ToolWindowFactory, DumbAware {
             }
             rebuildList()
         }
-        currentFileCheck.addActionListener { rebuildList() }
+        changesScopeBtn.addActionListener {
+            viewScope = "changes"
+            updateScopeControls()
+            rebuildChangesList()
+            fetchChanges()
+        }
+        workspaceScopeBtn.addActionListener {
+            viewScope = "workspace"
+            updateScopeControls()
+            rebuildList()
+        }
+        currentFileScopeBtn.addActionListener {
+            viewScope = "file"
+            updateScopeControls()
+            rebuildList()
+        }
+        diffScopeCombo.addActionListener {
+            diffScope = when (diffScopeCombo.selectedIndex) {
+                1 -> "staged"
+                2 -> "branch"
+                else -> "uncommitted"
+            }
+            fetchChanges()
+        }
+        refreshChangesBtn.addActionListener { fetchChanges() }
         searchField.addDocumentListener(object : SwingDocumentListener {
             override fun insertUpdate(e: SwingDocumentEvent?) = rebuildList()
             override fun removeUpdate(e: SwingDocumentEvent?) = rebuildList()
@@ -645,7 +798,7 @@ class HibouToolWindowFactory : ToolWindowFactory, DumbAware {
         manualBtn.addActionListener { service.setRescanMode("manual") }
         rescanBtn.addActionListener { service.rescan() }
         list.addListSelectionListener {
-            if (!it.valueIsAdjusting) {
+            if (!it.valueIsAdjusting && viewScope != "changes") {
                 updateDetail(list.selectedValue?.finding)
             }
         }
@@ -674,14 +827,21 @@ class HibouToolWindowFactory : ToolWindowFactory, DumbAware {
             add(left, BorderLayout.CENTER)
             add(right, BorderLayout.EAST)
         }
+        val scopeToggle = JPanel(FlowLayout(FlowLayout.LEFT, 0, 0)).apply {
+            add(changesScopeBtn)
+            add(workspaceScopeBtn)
+            add(currentFileScopeBtn)
+        }
         val filterRow = JPanel(FlowLayout(FlowLayout.LEFT, 6, 2)).apply {
             border = JBUI.Borders.empty(0, 6, 4, 6)
             searchField.preferredSize = Dimension(180, 26)
+            add(scopeToggle)
+            add(diffScopeCombo)
+            add(refreshChangesBtn)
             add(searchField)
             add(tabCombo)
             add(groupCombo)
             add(presetsBtn)
-            add(currentFileCheck)
         }
         val topBox = JPanel().apply {
             layout = BoxLayout(this, BoxLayout.Y_AXIS)
@@ -703,6 +863,22 @@ class HibouToolWindowFactory : ToolWindowFactory, DumbAware {
         toolWindow.contentManager.addContent(content)
 
         fun renderStatus() {
+            service.consumeRequestedChangesScope()?.let { reqScope ->
+                viewScope = "changes"
+                diffScope = when (reqScope) {
+                    "staged", "branch" -> reqScope
+                    else -> "uncommitted"
+                }
+                changesScopeBtn.isSelected = true
+                diffScopeCombo.selectedIndex = when (diffScope) {
+                    "staged" -> 1
+                    "branch" -> 2
+                    else -> 0
+                }
+                updateScopeControls()
+                fetchChanges()
+            }
+
             val isManual = service.rescanMode() == "manual"
             val isStale = isManual && service.manualDirty
             val isRescanning = service.rescanning
@@ -822,6 +998,7 @@ class HibouToolWindowFactory : ToolWindowFactory, DumbAware {
             metaLabel.isVisible = meta.isNotEmpty()
             cards.show(rootPanel, "findings")
             fetchFindings()
+            fetchChanges()
             refreshPresetsMenu()
         }
 
@@ -830,7 +1007,7 @@ class HibouToolWindowFactory : ToolWindowFactory, DumbAware {
         })
         project.messageBus.connect(content).subscribe(FileEditorManagerListener.FILE_EDITOR_MANAGER, object : FileEditorManagerListener {
             override fun selectionChanged(event: FileEditorManagerEvent) {
-                if (currentFileCheck.isSelected) rebuildList()
+                if (viewScope == "file") rebuildList()
             }
         })
         renderStatus()
@@ -843,7 +1020,9 @@ class HibouToolWindowFactory : ToolWindowFactory, DumbAware {
             return
         }
         val file = LSPIJUtils.findResourceFor(uri) ?: return
-        val line = f.obj("range")?.obj("start")?.get("line")?.asInt ?: 0
+        val line = f.obj("range")?.obj("start")?.get("line")?.asInt
+            ?: f.obj("baselineRange")?.obj("start")?.get("line")?.asInt
+            ?: 0
         OpenFileDescriptor(project, file, line, 0).navigate(true)
     }
 }

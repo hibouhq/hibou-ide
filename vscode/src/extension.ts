@@ -8,9 +8,10 @@ import { LanguageClient, LanguageClientOptions, Middleware, ResponseError, Serve
 import { FouineSetupNeededError, resolveBinary, resolveFouineBinary, userLevelSetting, userLevelStringSetting } from "./binary";
 
 const execFileAsync = promisify(execFile);
-import { isEphemeralWorktreePath, LocalEngineStatus, sortStatuses, Status, statusBar, statusForPath } from "./format";
+import { DiffScope, isEphemeralWorktreePath, LocalEngineStatus, PreCommitBlockOn, sortStatuses, Status, statusBar, statusBarWithDelta, statusForPath } from "./format";
 import { FindingsPanel } from "./panel";
 import { isInsecureRemote, normalizeServer } from "./platform";
+import { HibouBaseContentProvider, openPreCommitDiff, openPreCommitItem, PreCommitNode, PreCommitTreeProvider } from "./preCommitTree";
 import { DependencyPatchReview } from "./remediation";
 
 /** JSON-RPC error the language server returns when the hibou server predates
@@ -54,12 +55,14 @@ class Extension {
   private readonly log: vscode.LogOutputChannel;
   private readonly statusItem: vscode.StatusBarItem;
   private readonly panel: FindingsPanel;
+  private readonly preCommit: PreCommitTreeProvider;
   private readonly coverage: CoverageGutter;
   private readonly dependencyPatches: DependencyPatchReview;
   private schemaRegistered = false;
   /** hibou/* or fouine/* requests the running server advertised at initialize. */
   private serverRequests = new Set<string>();
   private gitSubs: vscode.Disposable[] = [];
+  private watchedRepos = new Set<string>();
   private manualDirty = false;
   private rescanning = false;
 
@@ -67,6 +70,13 @@ class Extension {
     this.log = vscode.window.createOutputChannel("hibou", { log: true });
     this.statusItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 50);
     this.statusItem.command = "hibou.showMenu";
+    this.preCommit = new PreCommitTreeProvider(
+      () => this.client,
+      () => this.mode,
+      (request) => this.serverRequests.has(request),
+      () => this.current()?.root ?? vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? "",
+      () => this.manualDirty,
+    );
     this.panel = new FindingsPanel(
       context,
       () => this.client,
@@ -77,12 +87,64 @@ class Extension {
       () => this.rescanMode(),
       () => this.manualDirty,
       () => this.rescanning,
+      (scope) => {
+        this.preCommit.setScope(scope);
+      },
+      () => {
+        void this.preCommit.refresh(true);
+      },
+      (finding, scope, baseCommit, root) => {
+        void openPreCommitDiff({
+          kind: "finding",
+          group: finding.delta === "fixed" ? "fixed" : finding.delta === "unverified" ? "unverified" : "added",
+          scope,
+          finding,
+          baseCommit,
+          root,
+        });
+      },
+      (finding, scope, baseCommit, root) => {
+        void openPreCommitItem({
+          kind: "finding",
+          group: finding.delta === "fixed" ? "fixed" : finding.delta === "unverified" ? "unverified" : "added",
+          scope,
+          finding,
+          baseCommit,
+          root,
+        });
+      },
     );
     this.coverage = new CoverageGutter(() => this.client, () => this.mode);
     this.dependencyPatches = new DependencyPatchReview(context.extensionUri);
+    const preCommitView = vscode.window.createTreeView("hibou.preCommit", {
+      treeDataProvider: this.preCommit,
+      showCollapseAll: true,
+    });
+    this.preCommit.attachView(preCommitView);
     const c = context.subscriptions;
-    c.push(this.log, this.statusItem, this.coverage, this.panel, this.dependencyPatches);
+    c.push(
+      this.log,
+      this.statusItem,
+      this.coverage,
+      this.panel,
+      this.preCommit,
+      preCommitView,
+      vscode.workspace.registerTextDocumentContentProvider("hibou-base", new HibouBaseContentProvider()),
+      this.dependencyPatches,
+    );
     c.push(vscode.window.registerWebviewViewProvider(FindingsPanel.viewType, this.panel, { webviewOptions: { retainContextWhenHidden: true } }));
+    c.push(
+      this.preCommit.onDidUpdate((snap) => {
+        this.panel.refreshChanges(snap);
+        this.renderStatus();
+      }),
+      vscode.languages.onDidChangeDiagnostics((e) => {
+        if (this.manualDirty) return;
+        if (e.uris.some((u) => u.scheme === "file")) {
+          this.preCommit.scheduleRefresh(450);
+        }
+      }),
+    );
 
     const cmd = (id: string, fn: (...args: any[]) => unknown) => c.push(vscode.commands.registerCommand(id, fn));
     cmd("hibou.connect", () => this.connect());
@@ -121,6 +183,11 @@ class Extension {
     });
     cmd("hibou.suppress", (arg: { uri: string; fingerprint: string; line: number }) => this.suppress(arg));
     cmd("hibou.triage", (arg: { uri: string; fingerprint: string; action: string }) => this.triage(arg));
+    cmd("hibou.preCommit.switchScope", () => this.switchPreCommitScope());
+    cmd("hibou.preCommit.refresh", () => this.refreshPreCommit());
+    cmd("hibou.preCommit.openInPanel", () => this.openPreCommitInPanel());
+    cmd("hibou.preCommit.openDiff", (node?: PreCommitNode) => openPreCommitDiff(node));
+    cmd("hibou.preCommit.openItem", (node?: PreCommitNode) => openPreCommitItem(node));
 
     c.push(vscode.window.onDidChangeActiveTextEditor(() => this.renderStatus()));
     c.push(
@@ -155,6 +222,15 @@ class Extension {
             this.syncOpenDocuments();
             void this.refresh();
           }
+        } else if (e.affectsConfiguration("hibou.preCommit")) {
+          if (e.affectsConfiguration("hibou.preCommit.defaultScope")) {
+            const next = vscode.workspace.getConfiguration("hibou").get<string>("preCommit.defaultScope");
+            if (next === "uncommitted" || next === "staged" || next === "branch") {
+              this.preCommit.setScope(next);
+            }
+          }
+          this.preCommit.scheduleRefresh(0, true);
+          this.renderStatus();
         }
       }),
     );
@@ -275,6 +351,9 @@ class Extension {
     client.onNotification("fouine/statusChanged", (lst: LocalLspStatus) => {
       this.setStatuses([mapLocalStatus(lst, wsRoot)]);
       this.panel.refresh();
+      if (lst.state === "ready" && !this.manualDirty) {
+        this.preCommit.scheduleRefresh(150);
+      }
     });
     try {
       const lst = await client.sendRequest<LocalLspStatus>("fouine/status");
@@ -282,6 +361,9 @@ class Extension {
     } catch (err) {
       this.setStatuses([{ root: wsRoot, mode: "local", state: "error", message: errorText(err) }]);
     }
+    this.preCommit.resetCapability();
+    void this.hookGitRepositories();
+    this.preCommit.scheduleRefresh(100);
   }
 
   private async startConnected(): Promise<void> {
@@ -378,6 +460,9 @@ class Extension {
       this.renderStatus();
       this.panel.refresh();
       this.coverage.refreshAll();
+      if (!this.manualDirty) {
+        this.preCommit.scheduleRefresh(200);
+      }
     });
     const list = (await client.sendRequest<Status[]>("hibou/status")).map((s) => ({ ...s, mode: "connected" as const }));
     if (list.length === 0) {
@@ -386,12 +471,16 @@ class Extension {
       this.setStatuses(sortStatuses(list));
     }
     void this.registerYamlSchema();
-    void this.shareGitRepositories(client);
+    void this.hookGitRepositories(client);
+    this.preCommit.resetCapability();
+    this.preCommit.scheduleRefresh(100);
   }
 
   async stop(): Promise<void> {
     for (const sub of this.gitSubs) sub.dispose();
     this.gitSubs = [];
+    this.watchedRepos.clear();
+    this.preCommit.clear();
     const client = this.client;
     this.client = undefined;
     this.serverRequests.clear();
@@ -435,7 +524,15 @@ class Extension {
   private renderStatus(): void {
     this.panel.post();
     const st = this.current();
-    const view = statusBar(st);
+    const preCommitEnabled = vscode.workspace.getConfiguration("hibou").get<boolean>("preCommit.enabled") !== false;
+    const rawBlockOn = vscode.workspace.getConfiguration("hibou").get<string>("preCommit.blockOn");
+    const blockOn: PreCommitBlockOn =
+      rawBlockOn === "off" || rawBlockOn === "secrets-and-critical" ? rawBlockOn : "secrets";
+    const view = statusBarWithDelta(
+      statusBar(st),
+      preCommitEnabled && !this.manualDirty ? this.preCommit.lastResult : undefined,
+      blockOn,
+    );
     this.statusItem.text = view.text;
     this.statusItem.tooltip = view.tooltip;
     this.statusItem.backgroundColor = view.warning ? new vscode.ThemeColor("statusBarItem.warningBackground") : undefined;
@@ -665,7 +762,36 @@ class Extension {
     } finally {
       this.rescanning = false;
       this.panel.post();
+      void this.preCommit.refresh(true);
     }
+  }
+
+  private async switchPreCommitScope(): Promise<void> {
+    const current = this.preCommit.scope;
+    const pick = await vscode.window.showQuickPick<{ label: string; description: string; scope: DiffScope }>(
+      [
+        { label: "Uncommitted", description: `${current === "uncommitted" ? "Current · " : ""}Staged + unstaged + untracked vs HEAD`, scope: "uncommitted" },
+        { label: "Staged", description: `${current === "staged" ? "Current · " : ""}Git index (:0) vs HEAD`, scope: "staged" },
+        { label: "Branch", description: `${current === "branch" ? "Current · " : ""}Working tree vs branch merge-base`, scope: "branch" },
+      ],
+      { title: "Hibou Pre-Commit Diff Scope" },
+    );
+    if (!pick) return;
+    this.preCommit.setScope(pick.scope);
+    this.panel.refreshChanges(this.preCommit.snapshot);
+  }
+
+  private async refreshPreCommit(): Promise<void> {
+    if (this.manualDirty && this.rescanMode() === "manual") {
+      await this.refresh();
+      return;
+    }
+    await this.preCommit.refresh(true);
+  }
+
+  private async openPreCommitInPanel(): Promise<void> {
+    await vscode.commands.executeCommand("hibou.findings.focus");
+    await this.panel.openChangesScope(this.preCommit.scope);
   }
 
   private openRepo(): void {
@@ -878,11 +1004,12 @@ class Extension {
     }
   }
 
-  /** Tells the language server about the repositories VS Code's git knows,
-   * filtering out ephemeral agent/worktree directories unless opted in. */
-  private async shareGitRepositories(client: LanguageClient): Promise<void> {
+  /** Subscribes to VS Code's git extension for Pre-Commit refreshes (all modes)
+   * and repository discovery (Connected Mode). */
+  private async hookGitRepositories(client?: LanguageClient): Promise<void> {
     interface GitRepo {
       rootUri: vscode.Uri;
+      state: { onDidChange: vscode.Event<void> };
     }
     interface GitAPI {
       state: string;
@@ -898,17 +1025,35 @@ class Extension {
     } catch {
       return;
     }
-    const send = () => {
-      if (this.client !== client || client.state !== State.Running) return;
-      const includeWorktrees = vscode.workspace.getConfiguration("hibou").get<boolean>("includeWorktrees") === true;
-      const topFolders = new Set((vscode.workspace.workspaceFolders ?? []).map((f) => f.uri.fsPath));
-      const roots = git.repositories
-        .filter((r) => includeWorktrees || topFolders.has(r.rootUri.fsPath) || !isEphemeralWorktreePath(r.rootUri.fsPath))
-        .map((r) => r.rootUri.toString());
-      void client.sendNotification("hibou/repositories", { roots });
+    const watchRepo = (repo: GitRepo) => {
+      const key = repo.rootUri.toString();
+      if (this.watchedRepos.has(key)) return;
+      this.watchedRepos.add(key);
+      this.gitSubs.push(
+        repo.state.onDidChange(() => {
+          this.preCommit.scheduleRefresh(200);
+        }),
+      );
     };
-    this.gitSubs.push(git.onDidOpenRepository(send), git.onDidChangeState(send));
-    send();
+    const sync = () => {
+      for (const r of git.repositories) watchRepo(r);
+      if (client && this.client === client && client.state === State.Running) {
+        const includeWorktrees = vscode.workspace.getConfiguration("hibou").get<boolean>("includeWorktrees") === true;
+        const topFolders = new Set((vscode.workspace.workspaceFolders ?? []).map((f) => f.uri.fsPath));
+        const roots = git.repositories
+          .filter((r) => includeWorktrees || topFolders.has(r.rootUri.fsPath) || !isEphemeralWorktreePath(r.rootUri.fsPath))
+          .map((r) => r.rootUri.toString());
+        void client.sendNotification("hibou/repositories", { roots });
+      }
+    };
+    this.gitSubs.push(
+      git.onDidOpenRepository(() => {
+        sync();
+        this.preCommit.scheduleRefresh(200);
+      }),
+      git.onDidChangeState(sync),
+    );
+    sync();
   }
 
   /** Validates .hibou.yaml against the server's schema through the Red Hat

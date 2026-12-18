@@ -15,6 +15,7 @@ import com.intellij.openapi.diagnostic.logger
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.vfs.VirtualFile
+import com.intellij.openapi.wm.ToolWindowManager
 import com.intellij.util.messages.Topic
 import com.redhat.devtools.lsp4ij.LanguageServerFactory
 import com.redhat.devtools.lsp4ij.LanguageServerManager
@@ -58,10 +59,12 @@ interface HibouServerApi : LanguageServer {
     @JsonRequest("hibou/presets") fun presets(params: JsonObject): CompletableFuture<JsonObject>
     @JsonRequest("hibou/presetSave") fun presetSave(params: JsonObject): CompletableFuture<JsonObject>
     @JsonRequest("hibou/presetDelete") fun presetDelete(params: JsonObject): CompletableFuture<JsonObject>
+    @JsonRequest("hibou/changes") fun changes(params: JsonObject): CompletableFuture<JsonObject>
 
     @JsonRequest("fouine/status") fun fouineStatus(): CompletableFuture<JsonObject>
     @JsonRequest("fouine/findings") fun fouineFindings(params: JsonObject): CompletableFuture<JsonObject>
     @JsonRequest("fouine/rescan") fun fouineRescan(): CompletableFuture<JsonObject>
+    @JsonRequest("fouine/changes") fun fouineChanges(params: JsonObject): CompletableFuture<JsonObject>
 }
 
 /** Agent worktree directories excluded from local analysis unless `includeWorktrees` is on. */
@@ -296,7 +299,52 @@ class HibouProjectService(private val project: Project) : Disposable {
     var rescanning: Boolean = false
         private set
 
+    @Volatile
+    private var requestedChangesScope: String? = null
+
     fun isLocalMode(): Boolean = activeMode == "local"
+
+    fun fetchChanges(scope: String, paths: List<String>? = null, root: String? = null): CompletableFuture<JsonObject?> {
+        if (activeMode !in setOf("local", "connected")) {
+            return CompletableFuture.completedFuture(null)
+        }
+        val method = if (isLocalMode()) "fouine/changes" else "hibou/changes"
+        if (!supports(method)) {
+            return CompletableFuture.completedFuture(null)
+        }
+        val targetRoot = root?.takeIf { it.isNotEmpty() } ?: statuses.firstOrNull()?.str("root").orEmpty().ifEmpty { project.basePath.orEmpty() }
+        val params = JsonObject().apply {
+            if (targetRoot.isNotEmpty()) addProperty("root", targetRoot)
+            addProperty("scope", scope)
+            addProperty("includeUnstagedCount", true)
+            if (!paths.isNullOrEmpty()) {
+                add("paths", JsonArray().apply { paths.forEach(::add) })
+            }
+        }
+        return server().thenCompose { api ->
+            if (api == null) CompletableFuture.completedFuture(null)
+            else if (isLocalMode()) api.fouineChanges(params)
+            else api.changes(params)
+        }.exceptionally { ex ->
+            logger<HibouProjectService>().info("$method failed: ${ex.message}")
+            null
+        }
+    }
+
+    fun openChangesInToolWindow(scope: String? = null) {
+        requestedChangesScope = scope ?: HibouSettings.get().effectivePreCommitScope()
+        ApplicationManager.getApplication().invokeLater {
+            if (project.isDisposed) return@invokeLater
+            ToolWindowManager.getInstance(project).getToolWindow("hibou")?.show()
+            project.messageBus.syncPublisher(HibouStatusListener.TOPIC).statusChanged()
+        }
+    }
+
+    internal fun consumeRequestedChangesScope(): String? {
+        val s = requestedChangesScope
+        requestedChangesScope = null
+        return s
+    }
 
     fun rescanMode(): String = HibouSettings.get().effectiveRescanMode()
 

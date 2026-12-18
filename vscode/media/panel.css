@@ -1061,3 +1061,98 @@ select {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+/* ---- view scope & pre-commit changes ---- */
+.scope-bar {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 2px;
+  margin: 8px 14px 0;
+  padding: 2px;
+  border-radius: 6px;
+  background: var(--vscode-input-background);
+}
+.scope-seg {
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 4px 4px;
+  border-radius: var(--radius);
+  color: var(--vscode-descriptionForeground);
+  font-size: 0.86em;
+  white-space: nowrap;
+}
+.scope-seg.active {
+  color: var(--vscode-foreground);
+  background: var(--vscode-sideBar-background);
+  box-shadow: 0 0 0 1px var(--vscode-widget-border, transparent);
+}
+.changes-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 10px 14px 6px;
+}
+.changes-scopes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.domain-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+  padding: 4px 14px 8px;
+}
+.domain-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: var(--radius);
+  border: 1px solid var(--vscode-widget-border, transparent);
+  background: var(--vscode-editorWidget-background, var(--vscode-input-background));
+  font-size: 0.86em;
+}
+.domain-name {
+  font-weight: 600;
+}
+.dom-added .domain-val {
+  color: var(--vscode-errorForeground, #e5534b);
+  font-weight: 600;
+}
+.dom-fixed .domain-val {
+  color: var(--vscode-testing-iconPassed, #3fb950);
+  font-weight: 600;
+}
+.dom-warn .domain-val {
+  color: var(--vscode-charts-yellow, #c69026);
+}
+.dom-muted .domain-val {
+  color: var(--vscode-descriptionForeground);
+}
+.changes-notice {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 14px 6px;
+  padding: 5px 8px;
+  border-radius: var(--radius);
+  font-size: 0.85em;
+  background: var(--vscode-inputValidation-infoBackground, rgba(68, 147, 248, 0.12));
+}
+.changes-notice.warn {
+  background: var(--vscode-inputValidation-warningBackground, rgba(209, 134, 22, 0.15));
+}
+.changes-group-head {
+  padding: 6px 14px 2px;
+  font-size: 0.82em;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--vscode-descriptionForeground);
+}

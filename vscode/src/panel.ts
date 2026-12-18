@@ -2,7 +2,8 @@ import { randomBytes } from "node:crypto";
 import * as vscode from "vscode";
 import { LanguageClient, State } from "vscode-languageclient/node";
 import type { ExtensionMode } from "./extension";
-import { effectiveQuery, formatRepoLabels, isRawUuid, migrateLegacyTabQuery, Status } from "./format";
+import { ChangeFinding, ChangesResult, DiffScope, effectiveQuery, formatRepoLabels, isRawUuid, migrateLegacyTabQuery, Status } from "./format";
+import type { ChangesLoadStatus, PreCommitSnapshot } from "./preCommitTree";
 
 export interface CodeFlowHop {
   uri: string;
@@ -61,6 +62,7 @@ interface ViewState {
   groupBy: "file" | "severity" | "rule";
   query: string;
   thisFile: boolean;
+  viewScope?: "changes" | "workspace" | "file";
   hideUnconfirmed: boolean;
   collapsed: string[];
   /** Work tree shown; "" follows the active/primary repository, "*" shows
@@ -89,6 +91,11 @@ type FromWebview =
   | { type: "open"; uri: string; line: number; column?: number }
   | { type: "openWeb"; url: string }
   | { type: "setView"; patch: Partial<ViewState> }
+  | { type: "setViewScope"; viewScope: "changes" | "workspace" | "file" }
+  | { type: "setDiffScope"; scope: DiffScope }
+  | { type: "refreshChanges" }
+  | { type: "openChangeDiff"; finding: ChangeFinding; scope?: DiffScope; baseCommit?: string; root?: string }
+  | { type: "openChangeItem"; finding: ChangeFinding; scope?: DiffScope; baseCommit?: string; root?: string }
   | { type: "setRescanMode"; mode: "auto" | "manual" }
   | { type: "refresh" }
   | { type: "command"; command: string }
@@ -120,6 +127,10 @@ export class FindingsPanel implements vscode.WebviewViewProvider, vscode.Disposa
   private loadedRoot = "";
   private timer: NodeJS.Timeout | undefined;
   private timerDueAt = 0;
+  private changesResult: ChangesResult | undefined;
+  private diffScope: DiffScope = "uncommitted";
+  private changesStatus: ChangesLoadStatus = "idle";
+  private changesError = "";
   private readonly subs: vscode.Disposable[] = [];
 
   constructor(
@@ -132,6 +143,10 @@ export class FindingsPanel implements vscode.WebviewViewProvider, vscode.Disposa
     private readonly rescanMode: () => "auto" | "manual" = () => "auto",
     private readonly rescanStale: () => boolean = () => false,
     private readonly rescanning: () => boolean = () => false,
+    private readonly onSwitchDiffScope: (scope: DiffScope) => void = () => undefined,
+    private readonly onRefreshChanges: () => void = () => undefined,
+    private readonly onOpenChangeDiff: (finding: ChangeFinding, scope: DiffScope, baseCommit: string, root: string) => void = () => undefined,
+    private readonly onOpenChangeItem: (finding: ChangeFinding, scope: DiffScope, baseCommit: string, root: string) => void = () => undefined,
   ) {
     const saved = context.workspaceState.get<Partial<ViewState>>(stateKey, {});
     const merged = { ...defaultView, ...saved };
@@ -197,6 +212,33 @@ export class FindingsPanel implements vscode.WebviewViewProvider, vscode.Disposa
     return this.status();
   }
 
+  refreshChanges(snap: PreCommitSnapshot): void {
+    this.changesResult = snap.result;
+    this.diffScope = snap.scope;
+    this.changesStatus = snap.status;
+    this.changesError = snap.error ?? "";
+    void this.view?.webview.postMessage({
+      type: "changes",
+      result: this.changesResult,
+      scope: this.diffScope,
+      status: this.changesStatus,
+      error: this.changesError,
+      manualDirty: this.rescanStale(),
+    });
+  }
+
+  async openChangesScope(scope?: DiffScope): Promise<void> {
+    if (scope && scope !== this.diffScope) {
+      this.diffScope = scope;
+      this.onSwitchDiffScope(scope);
+    }
+    this.state = { ...this.state, viewScope: "changes", thisFile: false };
+    await this.context.workspaceState.update(stateKey, this.state);
+    this.view?.show?.(false);
+    this.post();
+    this.onRefreshChanges();
+  }
+
   /** Re-renders without fetching (status or active editor changed). */
   post(): void {
     const statuses = this.statuses();
@@ -235,6 +277,10 @@ export class FindingsPanel implements vscode.WebviewViewProvider, vscode.Disposa
       allRepos: this.state.root === "*",
       loading: this.loading,
       activeUri: vscode.window.activeTextEditor?.document.uri.toString() ?? "",
+      changesResult: this.changesResult,
+      diffScope: this.diffScope,
+      changesStatus: this.changesStatus,
+      changesError: this.changesError,
     });
   }
 
@@ -340,6 +386,9 @@ export class FindingsPanel implements vscode.WebviewViewProvider, vscode.Disposa
       case "ready":
         this.post();
         this.refresh(0);
+        if ((this.state.viewScope ?? (this.state.thisFile ? "file" : "workspace")) === "changes") {
+          this.onRefreshChanges();
+        }
         return;
       case "open": {
         const pos = new vscode.Position(msg.line, msg.column ?? 0);
@@ -354,12 +403,53 @@ export class FindingsPanel implements vscode.WebviewViewProvider, vscode.Disposa
           (msg.patch.tab !== undefined && msg.patch.tab !== this.state.tab) ||
           (msg.patch.query !== undefined && msg.patch.query !== this.state.query) ||
           (msg.patch.root !== undefined && msg.patch.root !== this.state.root);
-        this.state = { ...this.state, ...msg.patch };
+        const nextPatch: Partial<ViewState> = { ...msg.patch };
+        if (msg.patch.thisFile !== undefined && msg.patch.viewScope === undefined) {
+          nextPatch.viewScope = msg.patch.thisFile ? "file" : "workspace";
+        }
+        this.state = { ...this.state, ...nextPatch };
         await this.context.workspaceState.update(stateKey, this.state);
         if (queryChanged) this.refresh(0);
         else this.post();
         return;
       }
+      case "setViewScope": {
+        this.state = {
+          ...this.state,
+          viewScope: msg.viewScope,
+          thisFile: msg.viewScope === "file",
+        };
+        await this.context.workspaceState.update(stateKey, this.state);
+        this.post();
+        if (msg.viewScope === "changes") {
+          this.onRefreshChanges();
+        }
+        return;
+      }
+      case "setDiffScope":
+        this.diffScope = msg.scope;
+        this.onSwitchDiffScope(msg.scope);
+        this.post();
+        return;
+      case "refreshChanges":
+        this.onRefreshChanges();
+        return;
+      case "openChangeDiff":
+        this.onOpenChangeDiff(
+          msg.finding,
+          msg.scope || this.changesResult?.scope || this.diffScope,
+          msg.baseCommit || this.changesResult?.baseCommit || this.changesResult?.baseRef || "HEAD",
+          msg.root || this.changesResult?.root || this.current()?.root || "",
+        );
+        return;
+      case "openChangeItem":
+        this.onOpenChangeItem(
+          msg.finding,
+          msg.scope || this.changesResult?.scope || this.diffScope,
+          msg.baseCommit || this.changesResult?.baseCommit || this.changesResult?.baseRef || "HEAD",
+          msg.root || this.changesResult?.root || this.current()?.root || "",
+        );
+        return;
       case "setRescanMode":
         await vscode.workspace.getConfiguration("hibou").update("rescanMode", msg.mode === "manual" ? "manual" : "auto", vscode.ConfigurationTarget.Global);
         this.post();

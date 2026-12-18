@@ -141,6 +141,37 @@
           "default": false,
           "markdownDescription": "Allow **hibou: Check Staged Changes for Secrets**. It sends your staged diff (`git diff --cached`) to the hibou server, which scans it and stores nothing. User or remote-machine setting only.",
           "scope": "machine"
+        },
+        "hibou.preCommit.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show the Hibou Pre-Commit delta view in Source Control and status bar."
+        },
+        "hibou.preCommit.defaultScope": {
+          "type": "string",
+          "enum": [
+            "uncommitted",
+            "staged",
+            "branch"
+          ],
+          "default": "uncommitted",
+          "description": "Default git diff scope for the Pre-Commit view and Changes panel."
+        },
+        "hibou.preCommit.blockOn": {
+          "type": "string",
+          "enum": [
+            "secrets",
+            "secrets-and-critical",
+            "off"
+          ],
+          "default": "secrets",
+          "description": "Which newly added findings highlight the status bar / gate pre-commit checks.",
+          "scope": "machine"
+        },
+        "hibou.preCommit.checkDependencies": {
+          "type": "boolean",
+          "default": true,
+          "description": "Check dependency manifest / lockfile changes via the Hibou server in Connected Mode (Phase 2)."
         }
       }
     },
@@ -237,6 +268,35 @@
         "command": "hibou.triage",
         "title": "Triage Finding",
         "category": "hibou"
+      },
+      {
+        "command": "hibou.preCommit.switchScope",
+        "title": "Switch Pre-Commit Diff Scope",
+        "category": "hibou",
+        "icon": "$(git-compare)"
+      },
+      {
+        "command": "hibou.preCommit.refresh",
+        "title": "Refresh Pre-Commit Check",
+        "category": "hibou",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "hibou.preCommit.openInPanel",
+        "title": "Open Changes in Panel",
+        "category": "hibou",
+        "icon": "$(open-preview)"
+      },
+      {
+        "command": "hibou.preCommit.openDiff",
+        "title": "Open Diff",
+        "category": "hibou",
+        "icon": "$(diff)"
+      },
+      {
+        "command": "hibou.preCommit.openItem",
+        "title": "Open Pre-Commit Finding",
+        "category": "hibou"
       }
     ],
     "menus": {
@@ -247,6 +307,14 @@
         },
         {
           "command": "hibou.triage",
+          "when": "false"
+        },
+        {
+          "command": "hibou.preCommit.openDiff",
+          "when": "false"
+        },
+        {
+          "command": "hibou.preCommit.openItem",
           "when": "false"
         },
         {
@@ -275,6 +343,28 @@
           "command": "hibou.openRepo",
           "when": "view == hibou.findings && hibou.mode == 'connected'",
           "group": "navigation"
+        },
+        {
+          "command": "hibou.preCommit.switchScope",
+          "when": "view == hibou.preCommit",
+          "group": "navigation@1"
+        },
+        {
+          "command": "hibou.preCommit.refresh",
+          "when": "view == hibou.preCommit",
+          "group": "navigation@2"
+        },
+        {
+          "command": "hibou.preCommit.openInPanel",
+          "when": "view == hibou.preCommit",
+          "group": "navigation@3"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "hibou.preCommit.openDiff",
+          "when": "view == hibou.preCommit && viewItem == hibouPreCommitFinding",
+          "group": "inline"
         }
       ]
     },
@@ -293,6 +383,13 @@
           "type": "webview",
           "id": "hibou.findings",
           "name": "Findings"
+        }
+      ],
+      "scm": [
+        {
+          "id": "hibou.preCommit",
+          "name": "Hibou · Pre-Commit",
+          "when": "config.hibou.preCommit.enabled"
         }
       ]
     }

@@ -32,6 +32,11 @@
   const expandedFlows = new Set(); // finding key -> flow expanded
   let draftQuery = null; // text typed but not applied yet
   let presetsOpen = false;
+  let changesData = null;
+  let changesScope = "uncommitted";
+  let changesManualDirty = false;
+  let changesStatus = "idle";
+  let changesError = "";
 
   let cweSets = null;
   const cweSearches = new Map();
@@ -42,6 +47,19 @@
     if (!msg) return;
     if (msg.type === "update") {
       data = msg;
+      if (msg.changesResult !== undefined) changesData = msg.changesResult;
+      if (msg.diffScope) changesScope = msg.diffScope;
+      if (msg.changesStatus) changesStatus = msg.changesStatus;
+      else if (changesData) changesStatus = "ready";
+      if (msg.changesError !== undefined) changesError = msg.changesError || "";
+      changesManualDirty = msg.rescanMode === "manual" && Boolean(msg.rescanStale);
+      render();
+    } else if (msg.type === "changes") {
+      changesData = msg.result || null;
+      if (msg.scope) changesScope = msg.scope;
+      changesStatus = msg.status || (changesData ? "ready" : "loading");
+      changesError = msg.error || "";
+      changesManualDirty = Boolean(msg.manualDirty);
       render();
     } else if (msg.type === "cwe") {
       if (msg.kind === "cweSets") cweSets = msg.data;
@@ -176,12 +194,22 @@
   const hasLocalFallback = (st) => !!st && st.mode === "connected" && st.state !== "ready" && st.local && st.local.state === "ready";
   const isShowingFindings = (st) => !!st && (st.state === "ready" || hasLocalFallback(st) || (multiRepo() && readyRepos().length > 0));
 
+  function currentViewScope() {
+    const st = (data && data.state) || {};
+    if (st.viewScope === "changes" || st.viewScope === "workspace" || st.viewScope === "file") return st.viewScope;
+    return st.thisFile ? "file" : "workspace";
+  }
+
   function render() {
     if (!data) return;
     const focused = document.activeElement;
     const active = focused && focused.id;
     const caret = active === "q" ? [focused.selectionStart, focused.selectionEnd] : null;
-    app.replaceChildren(fallbackBanner(), overview(), tabs(), toolbar(), body());
+    if (isShowingFindings(data.status) && currentViewScope() === "changes") {
+      app.replaceChildren(fallbackBanner(), overview(), scopeBar(), changesBody());
+    } else {
+      app.replaceChildren(fallbackBanner(), overview(), scopeBar(), tabs(), toolbar(), body());
+    }
     if (active) {
       const again = document.getElementById(active);
       if (again) {
@@ -460,6 +488,31 @@
   }
 
   // ---- tabs and toolbar ---------------------------------------------------
+  function scopeBar() {
+    if (!isShowingFindings(data.status)) return el("span");
+    const activeScope = currentViewScope();
+    const addedCount = changesData && Array.isArray(changesData.added) ? changesData.added.length : 0;
+    const seg = (id, label, iconName, count) =>
+      el(
+        "button",
+        {
+          class: `scope-seg${activeScope === id ? " active" : ""}`,
+          "aria-pressed": activeScope === id,
+          onclick: () => send({ type: "setViewScope", viewScope: id }),
+        },
+        icon(iconName),
+        el("span", { text: label }),
+        count > 0 ? el("span", { class: "tab-count", text: compactCount(count) }) : null,
+      );
+    return el(
+      "nav",
+      { class: "scope-bar", role: "group", "aria-label": "View scope" },
+      seg("changes", "Changes", "git-compare", addedCount),
+      seg("workspace", "Workspace", "folder-library", 0),
+      seg("file", "Current File", "file", 0),
+    );
+  }
+
   function tabs() {
     if (!isShowingFindings(data.status)) return el("span");
     const current = currentTab();
@@ -581,7 +634,6 @@
         { class: "row" },
         presetsControl(st.query),
         group,
-        chip("This file", st.thisFile, "file", { thisFile: !st.thisFile }, "Only findings in the active editor's file"),
         data.mode === "connected" ? chip("Re-confirmed only", st.hideUnconfirmed, "eye-closed", { hideUnconfirmed: !st.hideUnconfirmed }, "Hide findings the latest scan did not re-confirm") : null,
         collapseAllButton(),
       ),
@@ -1246,6 +1298,214 @@
           )
         : null,
     );
+  }
+
+  function changesBody() {
+    const scope = (changesData && changesData.scope) || changesScope || "uncommitted";
+    const subPill = (id, label, title) =>
+      el(
+        "button",
+        {
+          class: `chip${scope === id ? " on" : ""}`,
+          "aria-pressed": scope === id,
+          title,
+          onclick: () => send({ type: "setDiffScope", scope: id }),
+        },
+        label,
+      );
+    const header = el(
+      "div",
+      { class: "changes-head" },
+      el(
+        "div",
+        { class: "changes-scopes", role: "group", "aria-label": "Diff scope" },
+        subPill("uncommitted", "Uncommitted", "Staged + unstaged + untracked vs HEAD"),
+        subPill("staged", "Staged", "Staged index (:0) vs HEAD"),
+        subPill("branch", "Branch", "Working tree vs branch merge-base"),
+      ),
+      el(
+        "button",
+        { class: "icon-btn", title: "Refresh pre-commit changes", onclick: () => send({ type: "refreshChanges" }) },
+        icon("refresh"),
+      ),
+    );
+
+    if (changesManualDirty) {
+      return el(
+        "section",
+        { class: "changes-panel" },
+        header,
+        el("section", { class: "empty small" }, icon("warning", "big"), el("div", { class: "muted", text: "Outdated in Manual mode — click Rescan to refresh changes." })),
+      );
+    }
+
+    if (changesStatus === "unsupported") {
+      return el(
+        "section",
+        { class: "changes-panel" },
+        header,
+        el(
+          "section",
+          { class: "empty small" },
+          icon("warning", "big"),
+          el("div", { class: "muted", text: changesError || "Your running fouine / hibou binary predates pre-commit diff. Rebuild or upgrade it, then restart the language server." }),
+          el("div", { class: "actions" }, el("button", { class: "btn primary", onclick: () => send({ type: "command", command: "hibou.restart" }) }, "Restart Server")),
+        ),
+      );
+    }
+
+    if (changesStatus === "error") {
+      return el(
+        "section",
+        { class: "changes-panel" },
+        header,
+        el(
+          "section",
+          { class: "empty small" },
+          icon("error", "big"),
+          el("div", { class: "muted", text: changesError || "Pre-commit check failed." }),
+          el("div", { class: "actions" }, el("button", { class: "btn", onclick: () => send({ type: "refreshChanges" }) }, "Retry")),
+        ),
+      );
+    }
+
+    if (!changesData) {
+      return el(
+        "section",
+        { class: "changes-panel" },
+        header,
+        el("section", { class: "empty small" }, icon("loading", "big codicon-modifier-spin"), el("div", { class: "muted", text: "Checking changes…" })),
+      );
+    }
+
+    const domainLabels = { code: "Code", iac: "IaC", secrets: "Secrets", dependencies: "Dependencies", licenses: "Licenses" };
+    const domainList = (changesData.domains || []).filter((d) => d.domain !== "licenses" || d.state !== "not_evaluated");
+    const scorecard = domainList.length
+      ? el(
+          "div",
+          { class: "domain-grid" },
+          domainList.map((d) => {
+            let badge = "✓ Clean";
+            let cls = "dom-clean";
+            if (d.state === "added") {
+              badge = `+${d.added}`;
+              cls = "dom-added";
+            } else if (d.state === "fixed") {
+              badge = `✓${d.fixed}`;
+              cls = "dom-fixed";
+            } else if (d.state === "unverified") {
+              badge = "~ Unverified";
+              cls = "dom-warn";
+            } else if (d.state === "not_evaluated") {
+              badge = "Not evaluated";
+              cls = "dom-muted";
+            } else if (d.state === "stale") {
+              badge = "Outdated";
+              cls = "dom-warn";
+            }
+            return el(
+              "div",
+              { class: `domain-card ${cls}`, title: d.note || undefined },
+              el("span", { class: "domain-name", text: domainLabels[d.domain] || d.domain }),
+              el("span", { class: "domain-val", text: badge }),
+            );
+          }),
+        )
+      : null;
+
+    const notices = [];
+    if (changesData.configModified) {
+      notices.push(el("div", { class: "changes-notice warn" }, icon("warning"), " Security config (.fouineignore / .hibou.yaml) modified — excluded baseline findings marked unverified."));
+    }
+    if (changesData.truncated) {
+      notices.push(el("div", { class: "changes-notice" }, icon("info"), " Diff exceeds 200 files / 8 MiB limit — run `hibou diff --all-files` for complete analysis."));
+    }
+
+    const renderGroup = (title, kind, items) => {
+      if (!items || !items.length) return null;
+      return el(
+        "div",
+        { class: `changes-group changes-group-${kind}` },
+        el("div", { class: "changes-group-head", text: `${title} (${items.length})` }),
+        items.map((f) => {
+          const line = ((f.range && f.range.start && f.range.start.line) || (f.baselineRange && f.baselineRange.start && f.baselineRange.start.line) || 0) + 1;
+          const rel = f.path || f.baselinePath || "";
+          const loc = rel ? `${rel}:${line}` : `L${line}`;
+          const openTarget = () => {
+            const payload = {
+              finding: f,
+              scope: changesData.scope || changesScope,
+              baseCommit: changesData.baseCommit || changesData.baseRef,
+              root: changesData.root,
+            };
+            if (kind === "fixed") {
+              send({ type: "openChangeDiff", ...payload });
+            } else {
+              send({ type: "openChangeItem", ...payload });
+            }
+          };
+          return el(
+            "div",
+            {
+              class: "item changes-item",
+              tabindex: "0",
+              role: "button",
+              onclick: openTarget,
+              onkeydown: (e) => (e.key === "Enter" || e.key === " ") && (e.preventDefault(), openTarget()),
+            },
+            el("span", { class: "lead" }, el("span", { class: `dot sev-${f.severity || "unknown"}` })),
+            el(
+              "span",
+              { class: "body" },
+              el("span", { class: "title", text: f.title || f.ruleId || f.rule || "Finding" }),
+              el(
+                "span",
+                { class: "sub" },
+                f.ruleId || f.rule ? el("span", { class: "rule-pill", text: f.ruleId || f.rule }) : null,
+                el("span", { class: "sub-text", text: loc }),
+              ),
+            ),
+            el(
+              "button",
+              {
+                class: "icon-btn row-action",
+                title: "Open diff",
+                onclick: (e) => {
+                  e.stopPropagation();
+                  send({
+                    type: "openChangeDiff",
+                    finding: f,
+                    scope: changesData.scope || changesScope,
+                    baseCommit: changesData.baseCommit || changesData.baseRef,
+                    root: changesData.root,
+                  });
+                },
+              },
+              icon("diff"),
+            ),
+          );
+        }),
+      );
+    };
+
+    const emptyStaged =
+      scope === "staged" && changesData.changedFiles === 0
+        ? changesData.unstagedFiles > 0
+          ? `Nothing staged yet (${changesData.unstagedFiles} unstaged ${changesData.unstagedFiles === 1 ? "file" : "files"})`
+          : "Nothing staged yet"
+        : null;
+
+    const added = changesData.added || [];
+    const fixed = changesData.fixed || [];
+    const unverified = changesData.unverified || [];
+    const listContent =
+      emptyStaged
+        ? el("section", { class: "empty small" }, icon("git-commit", "big"), el("div", { class: "muted", text: emptyStaged }))
+        : !added.length && !fixed.length && !unverified.length
+          ? el("section", { class: "empty small" }, icon("check", "big ok"), el("div", { class: "muted", text: `✓ Clean (${changesData.changedFiles || 0} changed file${changesData.changedFiles === 1 ? "" : "s"} vs ${changesData.baseRef || "HEAD"})` }))
+          : el("div", { class: "list" }, renderGroup("Added", "added", added), renderGroup("Fixed locally", "fixed", fixed), renderGroup("Changed, unverified", "unverified", unverified));
+
+    return el("section", { class: "changes-panel" }, header, scorecard, notices, listContent);
   }
 
   function ago(iso) {
