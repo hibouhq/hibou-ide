@@ -73,6 +73,22 @@ export function isRawUuid(value: string | undefined): boolean {
 }
 
 export type FindingTab = "all" | "code" | "iac" | "dependencies" | "secrets";
+export type FindingConcern = "security" | "reliability" | "performance" | "maintainability";
+
+export function concernLabel(concern: string | undefined): string {
+  switch ((concern ?? "").toLowerCase()) {
+    case "security":
+      return "Security";
+    case "reliability":
+      return "Reliability";
+    case "performance":
+      return "Performance";
+    case "maintainability":
+      return "Maintainability";
+    default:
+      return "";
+  }
+}
 
 const LEGACY_TAB_MAP: Record<string, FindingTab> = {
   "-type:dependency,container,malware,secret": "code",
@@ -88,18 +104,24 @@ export function migrateLegacyTabQuery(tab: FindingTab | undefined, query: string
   if (!raw) return { tab: currentTab, query: "" };
   const tokens = raw.split(/\s+/);
   let extracted: FindingTab | undefined;
+  let changed = false;
   const kept: string[] = [];
   for (const tok of tokens) {
-    const mapped = LEGACY_TAB_MAP[tok];
+    const lower = tok.toLowerCase();
+    const mapped = LEGACY_TAB_MAP[lower];
     if (mapped && !extracted) {
       extracted = mapped;
+      changed = true;
+    } else if (lower === "category:security") {
+      kept.push("concern:security");
+      changed = true;
     } else {
       kept.push(tok);
     }
   }
-  if (!extracted) return { tab: currentTab, query: raw };
+  if (!changed) return { tab: currentTab, query: raw };
   return {
-    tab: currentTab === "all" ? extracted : currentTab,
+    tab: currentTab === "all" && extracted ? extracted : currentTab,
     query: kept.join(" ").trim(),
   };
 }

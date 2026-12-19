@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  concernLabel,
   countsLabel,
   effectiveQuery,
   formatCompactCount,
@@ -209,4 +210,20 @@ test("statusForPath picks the innermost workspace", () => {
   assert.equal(statusForPath([a, b], "/w/other.go"), a);
   assert.equal(statusForPath([a, b], "C:\\elsewhere"), a);
   assert.equal(statusForPath([b], "/w/nestedfile.go"), b); // falls back to the first
+});
+
+test("concernLabel and legacy category:security query migration", () => {
+  assert.equal(concernLabel("security"), "Security");
+  assert.equal(concernLabel("RELIABILITY"), "Reliability");
+  assert.equal(concernLabel("performance"), "Performance");
+  assert.equal(concernLabel("maintainability"), "Maintainability");
+  assert.equal(concernLabel("unknown"), "");
+  assert.deepEqual(migrateLegacyTabQuery("all", "category:security severity:high"), {
+    tab: "all",
+    query: "concern:security severity:high",
+  });
+  assert.deepEqual(migrateLegacyTabQuery("all", "category:iac tag:cis"), {
+    tab: "iac",
+    query: "tag:cis",
+  });
 });

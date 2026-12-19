@@ -193,4 +193,32 @@ class PureTest {
             downstream.toString(StandardCharsets.UTF_8),
         )
     }
+
+    @Test
+    fun concernLabelsAndFilterCounts() {
+        assertEquals("Security", concernLabel("security"))
+        assertEquals("Reliability", concernLabel("RELIABILITY"))
+        assertEquals("Performance", concernLabel("performance"))
+        assertEquals("Maintainability", concernLabel("maintainability"))
+        assertEquals("", concernLabel("other"))
+        assertEquals("concern:security severity:high", migrateLegacyFilterQuery("category:security severity:high"))
+
+        val f1 = JsonParser.parseString(
+            """{"title":"SQLi","severity":"high","status":"detected","category":"sast","type":"sast","concern":"security","tags":["owasp","sql"]}""",
+        ).asJsonObject
+        val f2 = JsonParser.parseString(
+            """{"title":"Timeout missing","severity":"medium","status":"detected","category":"sast","type":"sast","concern":"reliability","tags":["net"]}""",
+        ).asJsonObject
+        val summary = filterFindingsWithCounts(
+            allFindings = listOf(f1, f2),
+            activeTab = "all",
+            showSuppressed = false,
+            query = "concern:reliability tag:net",
+        )
+        assertEquals(1, summary.findings.size)
+        assertEquals(2, summary.totalCount)
+        assertEquals(1, summary.hiddenBlockerCount)
+        assertEquals(1, summary.concernCounts["security"])
+        assertEquals(1, summary.concernCounts["reliability"])
+    }
 }

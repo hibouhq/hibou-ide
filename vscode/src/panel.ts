@@ -23,6 +23,8 @@ export interface PanelFinding {
   accepted: boolean;
   type: string;
   category?: "sast" | "iac" | "dependency" | "secret";
+  concern?: string;
+  tags?: string[];
   origin?: "server" | "local" | "merged";
   rule?: string;
   scanner?: string;
@@ -116,6 +118,9 @@ export class FindingsPanel implements vscode.WebviewViewProvider, vscode.Disposa
   private findings: PanelFinding[] = [];
   /** Every finding, unfiltered: tab counts and "in this view" completion. */
   private all: PanelFinding[] = [];
+  private totalCount = 0;
+  private hiddenBlockerCount = 0;
+  private concernCounts: Record<string, number> = {};
   private error = "";
   private serverPresets: PresetItem[] = [];
   private canWriteUser = false;
@@ -267,6 +272,9 @@ export class FindingsPanel implements vscode.WebviewViewProvider, vscode.Disposa
       status,
       findings: this.findings,
       all: this.all,
+      totalCount: this.totalCount || this.all.length,
+      hiddenBlockerCount: this.hiddenBlockerCount,
+      concernCounts: this.concernCounts,
       error: this.error,
       presets: this.allPresets(),
       canWriteUser: this.canWriteUser,
@@ -306,19 +314,28 @@ export class FindingsPanel implements vscode.WebviewViewProvider, vscode.Disposa
     try {
       if (mode === "local") {
         try {
-          const all = await client.sendRequest<{ findings: PanelFinding[] }>("fouine/findings", {});
+          const all = await client.sendRequest<{ findings: PanelFinding[]; totalCount?: number; concernCounts?: Record<string, number> }>("fouine/findings", {});
           this.all = sanitizeFindings(all.findings ?? []);
+          this.totalCount = all.totalCount ?? this.all.length;
+          this.concernCounts = all.concernCounts ?? {};
           const q = effectiveQuery(mode, this.state.tab, this.state.query);
           if (q) {
-            const res = await client.sendRequest<{ findings: PanelFinding[]; error?: string }>("fouine/findings", { query: q });
+            const res = await client.sendRequest<{ findings: PanelFinding[]; totalCount?: number; hiddenBlockerCount?: number; concernCounts?: Record<string, number>; error?: string }>("fouine/findings", { query: q });
             this.findings = sanitizeFindings(res.findings ?? []);
+            this.totalCount = res.totalCount ?? this.totalCount;
+            this.hiddenBlockerCount = res.hiddenBlockerCount ?? computeHiddenBlockers(this.all, this.findings);
+            this.concernCounts = res.concernCounts ?? this.concernCounts;
             this.error = res.error ?? "";
           } else {
             this.findings = this.all;
+            this.hiddenBlockerCount = 0;
             this.error = "";
           }
         } catch (err) {
           this.findings = [];
+          this.totalCount = 0;
+          this.hiddenBlockerCount = 0;
+          this.concernCounts = {};
           this.error = err instanceof Error ? err.message : String(err);
         }
         this.serverPresets = [];
@@ -334,13 +351,17 @@ export class FindingsPanel implements vscode.WebviewViewProvider, vscode.Disposa
       try {
         const all = await client.sendRequest<{ findings: PanelFinding[] }>("hibou/findings", { root });
         this.all = sanitizeFindings(all.findings ?? []);
+        this.totalCount = this.all.length;
+        this.concernCounts = {};
         const q = effectiveQuery(mode, this.state.tab, this.state.query);
         if (q) {
           const res = await client.sendRequest<{ findings: PanelFinding[]; error?: string }>("hibou/findings", { root, query: q });
           this.findings = sanitizeFindings(res.findings ?? []);
+          this.hiddenBlockerCount = computeHiddenBlockers(this.all, this.findings);
           this.error = res.error ?? "";
         } else {
           this.findings = this.all;
+          this.hiddenBlockerCount = 0;
           this.error = "";
         }
       } catch (err) {
@@ -607,4 +628,17 @@ export class FindingsPanel implements vscode.WebviewViewProvider, vscode.Disposa
 
 function sanitizeFindings(list: PanelFinding[]): PanelFinding[] {
   return list.map((f) => (isRawUuid(f.advisoryId) ? { ...f, advisoryId: undefined } : f));
+}
+
+function computeHiddenBlockers(all: PanelFinding[], visible: PanelFinding[]): number {
+  const seen = new Set(visible.map((f) => f.fingerprint));
+  let hidden = 0;
+  for (const f of all) {
+    if (f.status === "suppressed" || f.accepted) continue;
+    if (seen.has(f.fingerprint)) continue;
+    if (f.severity === "critical" || f.severity === "high" || f.severity === "error") {
+      hidden++;
+    }
+  }
+  return hidden;
 }

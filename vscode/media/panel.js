@@ -9,6 +9,8 @@
   const FIELDS = [
     { key: "type", label: "Type", options: ["dependency", "sast", "iac", "secret", "malware", "dast", "container", "fuzzing", "manual", "generic"] },
     { key: "category", label: "Category", options: ["sast", "iac", "dependency", "secret"] },
+    { key: "concern", label: "Concern", options: ["security", "reliability", "performance", "maintainability"], description: "Primary finding concern" },
+    { key: "tag", label: "Tag", dynamic: (f) => Array.isArray(f.tags) ? f.tags : [], description: "Secondary rule tags", freeform: true },
     { key: "severity", label: "Severity", options: ["critical", "high", "medium", "unknown", "low", "info"] },
     { key: "status", label: "Status", options: ["detected", "resolved", "suppressed"] },
     { key: "acceptance", label: "Triage", options: ["open", "accepted", "risk_accepted", "false_positive", "disputed"] },
@@ -124,6 +126,14 @@
   }
   const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
   const isRawUuid = (v) => typeof v === "string" && UUID_RE.test(v.trim());
+
+  const CONCERN_LABELS = {
+    security: "Security",
+    reliability: "Reliability",
+    performance: "Performance",
+    maintainability: "Maintainability",
+  };
+  const concernLabel = (c) => (c && CONCERN_LABELS[String(c).toLowerCase()]) || "";
 
   function tabOf(f) {
     if (f.category === "iac") return "iac";
@@ -444,6 +454,7 @@
       "select",
       {
         class: "repo-select",
+        "aria-label": "Repository",
         title: data.allRepos ? "Every repository of the workspace" : data.followsEditor ? "Following the active editor's repository" : "Repository shown (pinned)",
         onchange: (e) => setView({ root: e.target.value === FOLLOW ? "" : e.target.value }),
       },
@@ -519,6 +530,20 @@
     const explicitType = /(^|\s)(?:-?type:\S+|category:\S+)/.test(data.state.query || "");
     const list = (data.all || data.findings).filter((f) => !muted(f));
     const countFor = (id) => (id === "all" ? list.length : list.filter((f) => tabOf(f) === id).length);
+    const tabIds = data.mode === "local" ? ["all", "code", "iac", "secrets"] : ["all", "code", "dependencies", "secrets"];
+    const onTabKey = (id, e) => {
+      if (e.key !== "ArrowRight" && e.key !== "ArrowLeft") return;
+      e.preventDefault();
+      const idx = tabIds.indexOf(id);
+      if (idx < 0) return;
+      const next = tabIds[(idx + (e.key === "ArrowRight" ? 1 : tabIds.length - 1)) % tabIds.length];
+      if (explicitType) {
+        draftQuery = null;
+        setView({ tab: next, query: withTab(data.state.query, "all") });
+      } else {
+        setView({ tab: next });
+      }
+    };
     const tab = (id, label, iconName) => {
       const n = countFor(id);
       const on = current === id;
@@ -527,8 +552,10 @@
         {
           class: `tab${on ? " active" : ""}`,
           role: "tab",
+          tabindex: on ? "0" : "-1",
           "aria-selected": on,
           title: id === "all" ? "Show all findings" : `Filter to ${label}`,
+          onkeydown: (e) => onTabKey(id, e),
           onclick: () => {
             if (explicitType) {
               draftQuery = null;
@@ -544,9 +571,9 @@
       );
     };
     if (data.mode === "local") {
-      return el("nav", { class: "tabs", role: "tablist" }, tab("all", "All", "list-flat"), tab("code", "SAST", "code"), tab("iac", "IaC", "server-environment"), tab("secrets", "Secrets", "key"));
+      return el("nav", { class: "tabs", role: "tablist", "aria-label": "Finding categories" }, tab("all", "All", "list-flat"), tab("code", "SAST", "code"), tab("iac", "IaC", "server-environment"), tab("secrets", "Secrets", "key"));
     }
-    return el("nav", { class: "tabs", role: "tablist" }, tab("all", "All", "list-flat"), tab("code", "Code", "code"), tab("dependencies", "Deps", "package"), tab("secrets", "Secrets", "key"));
+    return el("nav", { class: "tabs", role: "tablist", "aria-label": "Finding categories" }, tab("all", "All", "list-flat"), tab("code", "Code", "code"), tab("dependencies", "Deps", "package"), tab("secrets", "Secrets", "key"));
   }
 
   function toolbar() {
@@ -559,9 +586,12 @@
       spellcheck: "false",
       autocomplete: "off",
       role: "combobox",
+      "aria-label": "Filter findings",
       "aria-autocomplete": "list",
+      "aria-controls": "suggest",
       "aria-expanded": suggest.items.length > 0,
-      placeholder: "Filter: severity:high AND file:cmd/",
+      "aria-activedescendant": suggest.items.length > 0 ? `sg-opt-${suggest.index}` : undefined,
+      placeholder: "Filter: concern:security AND file:cmd/",
       value,
       title: "Enter to apply, Tab to complete.",
       oninput: (e) => {
@@ -610,7 +640,7 @@
       el("button", { class: `chip${on ? " on" : ""}`, title, "aria-pressed": on, onclick: () => setView(patch) }, icon(iconName), ` ${label}`);
     const group = el(
       "select",
-      { class: "group", title: "Group by (dependencies always group by package)", onchange: (e) => setView({ groupBy: e.target.value }) },
+      { class: "group", "aria-label": "Group findings by", title: "Group by (dependencies always group by package)", onchange: (e) => setView({ groupBy: e.target.value }) },
       [
         ["file", "By file"],
         ["severity", "By severity"],
@@ -625,8 +655,8 @@
         { class: "search" },
         icon("filter"),
         input,
-        el("div", { id: "suggest", class: "suggest", role: "listbox" }),
-        st.query ? el("button", { class: "icon-btn", title: "Clear filter", onclick: () => ((draftQuery = null), setView({ query: "" })) }, icon("close")) : null,
+        el("div", { id: "suggest", class: "suggest", role: "listbox", "aria-label": "Filter suggestions" }),
+        st.query ? el("button", { class: "icon-btn", "aria-label": "Clear filter", title: "Clear filter", onclick: () => ((draftQuery = null), setView({ query: "" })) }, icon("close")) : null,
       ),
       data.error ? el("div", { class: "error" }, icon("error"), " ", data.error) : null,
       el(
@@ -891,6 +921,12 @@
   function renderSuggestions() {
     const box = document.getElementById("suggest");
     if (!box) return;
+    const input = document.getElementById("q");
+    if (input) {
+      input.setAttribute("aria-expanded", String(suggest.items.length > 0));
+      if (suggest.items.length > 0) input.setAttribute("aria-activedescendant", `sg-opt-${suggest.index}`);
+      else if (typeof input.removeAttribute === "function") input.removeAttribute("aria-activedescendant");
+    }
     if (!suggest.items.length) {
       box.classList.remove("open");
       box.replaceChildren();
@@ -902,12 +938,14 @@
         el(
           "div",
           {
+            id: `sg-opt-${i}`,
             class: `sg sg-${it.kind}${i === suggest.index ? " active" : ""}${it.exclude ? " sg-exclude" : ""}`,
             role: "option",
+            "aria-selected": i === suggest.index,
             onmousedown: (e) => {
               e.preventDefault();
-              const input = document.getElementById("q");
-              if (input) accept(input, it);
+              const inp = document.getElementById("q");
+              if (inp) accept(inp, it);
             },
           },
           icon(it.kind === "op" ? "symbol-operator" : it.kind === "key" ? "symbol-field" : "symbol-constant"),
@@ -920,11 +958,36 @@
     if (active) active.scrollIntoView({ block: "nearest" });
   }
 
+  function disclosureBanner(list) {
+    const total = typeof data.totalCount === "number" && data.totalCount > 0 ? data.totalCount : (data.all || data.findings).length;
+    const hiddenBlockers = typeof data.hiddenBlockerCount === "number" ? data.hiddenBlockerCount : 0;
+    const isFiltered = list.length < total || hiddenBlockers > 0;
+    if (!isFiltered) return null;
+    const parts = [`Showing ${list.length} of ${total}`];
+    if (hiddenBlockers > 0) {
+      parts.push(`${hiddenBlockers} blocking finding${hiddenBlockers === 1 ? "" : "s"} hidden`);
+    }
+    return el(
+      "div",
+      { class: `filter-disclosure${hiddenBlockers > 0 ? " has-blockers" : ""}`, role: "status", "aria-live": "polite" },
+      el("span", { text: parts.join(" · ") }),
+      el(
+        "button",
+        {
+          class: "banner-btn",
+          onclick: () => ((draftQuery = null), setView({ tab: "all", query: "", thisFile: false, hideUnconfirmed: false })),
+        },
+        "Show all",
+      ),
+    );
+  }
+
   // ---- list -----------------------------------------------------------------
   function body() {
     if (!isShowingFindings(data.status)) return el("span");
     const st = data.state;
     const list = visibleFindings();
+    const disclosure = disclosureBanner(list);
     if (!list.length) {
       if (data.loading) {
         return el(
@@ -940,6 +1003,7 @@
       return el(
         "section",
         { class: "empty small" },
+        disclosure,
         icon(hasFilter ? "filter" : "check", hasFilter ? "big" : "big ok"),
         el("div", { class: "muted", text: hasFilter ? "Nothing matches the filter." : "No open findings." }),
         queryFiltered
@@ -967,9 +1031,9 @@
       const repoInfo = (root) => (data.repos || []).find((r) => r.root === root) || {};
       const label = (root) => repoInfo(root).label || root.split(/[\\/]/).pop() || "repository";
       const repoSections = [...byRoot.entries()].sort((a, b) => label(a[0]).localeCompare(label(b[0])));
-      return el("section", { class: "list" }, header, repoSections.map(([root, items]) => repoSection(root, repoInfo(root), items, by)));
+      return el("section", { class: "list" }, disclosure, header, repoSections.map(([root, items]) => repoSection(root, repoInfo(root), items, by)));
     }
-    return el("section", { class: "list" }, header, groupFindings(list, by).map((g) => groupNode(g)));
+    return el("section", { class: "list" }, disclosure, header, groupFindings(list, by).map((g) => groupNode(g)));
   }
 
   function expandedGroupKey(f, by) {
@@ -1218,6 +1282,9 @@
       .filter(Boolean)
       .join("\n");
 
+    const cLabel = concernLabel(f.concern);
+    const concernBadge = cLabel ? el("span", { class: `tag tag-concern tag-concern-${String(f.concern).toLowerCase()}`, text: cLabel }) : null;
+    const tagBadges = Array.isArray(f.tags) ? f.tags.slice(0, 3).map((t) => el("span", { class: "tag tag-meta", text: t })) : [];
     const originBadge =
       data.mode === "connected" && f.origin === "local"
         ? el("span", { class: "tag tag-local", text: "local" })
@@ -1241,11 +1308,13 @@
           "span",
           { class: "body" },
           el("span", { class: "title", text: f.title || f.rule || advId || "finding" }),
-          sub || showRulePill || marks.length || originBadge || hasFlow
+          sub || showRulePill || marks.length || originBadge || concernBadge || tagBadges.length || hasFlow
             ? el(
                 "span",
                 { class: "sub" },
                 showRulePill ? el("span", { class: "rule-pill", text: f.rule }) : null,
+                concernBadge,
+                ...tagBadges,
                 sub ? el("span", { class: "sub-text", text: sub }) : null,
                 originBadge,
                 hasFlow

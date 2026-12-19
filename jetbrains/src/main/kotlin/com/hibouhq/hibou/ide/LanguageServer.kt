@@ -877,3 +877,124 @@ internal fun formatRepoLabels(statuses: List<JsonObject>): Map<String, String> {
 fun JsonObject.str(key: String): String = get(key)?.takeIf { it.isJsonPrimitive }?.asString.orEmpty()
 
 fun JsonObject.obj(key: String): JsonObject? = get(key)?.takeIf { it.isJsonObject }?.asJsonObject
+
+internal fun concernLabel(raw: String): String = when (raw.trim().lowercase(Locale.ROOT)) {
+    "security" -> "Security"
+    "reliability" -> "Reliability"
+    "performance" -> "Performance"
+    "maintainability" -> "Maintainability"
+    else -> ""
+}
+
+internal fun migrateLegacyFilterQuery(query: String): String =
+    query.trim()
+        .split(Regex("\\s+"))
+        .filter { it.isNotEmpty() }
+        .joinToString(" ") { tok ->
+            if (tok.equals("category:security", ignoreCase = true)) "concern:security" else tok
+        }
+
+internal data class FilteredFindingsSummary(
+    val findings: List<JsonObject>,
+    val totalCount: Int,
+    val hiddenBlockerCount: Int,
+    val concernCounts: Map<String, Int>,
+)
+
+internal fun filterFindingsWithCounts(
+    allFindings: List<JsonObject>,
+    activeTab: String,
+    showSuppressed: Boolean,
+    query: String,
+    activeFile: String? = null,
+    presetQuery: JsonObject? = null,
+): FilteredFindingsSummary {
+    val concernCounts = linkedMapOf<String, Int>()
+    for (f in allFindings) {
+        val c = f.str("concern").lowercase(Locale.ROOT)
+        if (c.isNotEmpty()) {
+            concernCounts[c] = (concernCounts[c] ?: 0) + 1
+        }
+    }
+
+    val normalized = migrateLegacyFilterQuery(query)
+    val tokens = if (normalized.isEmpty()) emptyList() else normalized.split(Regex("\\s+"))
+    val freeText = mutableListOf<String>()
+    val requiredConcerns = mutableSetOf<String>()
+    val requiredTags = mutableSetOf<String>()
+    val requiredCategories = mutableSetOf<String>()
+    val requiredTypes = mutableSetOf<String>()
+    val requiredSeverities = mutableSetOf<String>()
+
+    for (tok in tokens) {
+        val colon = tok.indexOf(':')
+        if (colon > 0) {
+            val k = tok.substring(0, colon).lowercase(Locale.ROOT)
+            val v = tok.substring(colon + 1).lowercase(Locale.ROOT)
+            when (k) {
+                "concern" -> requiredConcerns += v
+                "tag" -> requiredTags += v
+                "category" -> requiredCategories += v
+                "type" -> requiredTypes += v
+                "severity" -> requiredSeverities += v
+                else -> freeText += tok.lowercase(Locale.ROOT)
+            }
+        } else {
+            freeText += tok.lowercase(Locale.ROOT)
+        }
+    }
+
+    val presetSev = presetQuery?.getAsJsonArray("severity")?.map { it.asString.lowercase(Locale.ROOT) }?.toSet().orEmpty()
+    val presetCat = presetQuery?.getAsJsonArray("category")?.map { it.asString.lowercase(Locale.ROOT) }?.toSet().orEmpty()
+    val presetKev = presetQuery?.get("kev")?.takeIf { it.isJsonPrimitive }?.asBoolean == true
+    val presetFix = presetQuery?.get("fixAvailable")?.takeIf { it.isJsonPrimitive }?.asBoolean == true
+
+    val kept = mutableListOf<JsonObject>()
+    var hiddenBlockers = 0
+
+    for (f in allFindings) {
+        val sev = f.str("severity").lowercase(Locale.ROOT)
+        val cat = f.str("category").lowercase(Locale.ROOT)
+        val typ = f.str("type").lowercase(Locale.ROOT)
+        val concern = f.str("concern").lowercase(Locale.ROOT)
+        val tags = f.getAsJsonArray("tags")?.mapNotNull { it.takeIf { p -> p.isJsonPrimitive }?.asString?.lowercase(Locale.ROOT) }?.toSet().orEmpty()
+        val suppressed = f.str("status") == "suppressed" || f.get("accepted")?.asBoolean == true
+
+        var match = when (activeTab) {
+            "high" -> !suppressed && sev in setOf("critical", "high")
+            "secrets" -> !suppressed && cat == "secret"
+            "suppressed" -> suppressed
+            else -> showSuppressed || !suppressed
+        }
+        if (match && activeFile != null) {
+            val uriPath = runCatching { java.net.URI(f.str("uri")).path }.getOrDefault(f.str("path")).replace('\\', '/').lowercase(Locale.ROOT)
+            match = uriPath == activeFile || (f.str("path").isNotEmpty() && activeFile.endsWith("/" + f.str("path").replace('\\', '/').lowercase(Locale.ROOT)))
+        }
+        if (match && presetKev) match = f.get("kev")?.asBoolean == true
+        if (match && presetFix) match = f.get("fixAvailable")?.asBoolean == true
+        if (match && presetSev.isNotEmpty()) match = sev in presetSev
+        if (match && presetCat.isNotEmpty()) match = cat in presetCat
+        if (match && requiredConcerns.isNotEmpty()) match = concern in requiredConcerns
+        if (match && requiredTags.isNotEmpty()) match = requiredTags.all { it in tags }
+        if (match && requiredCategories.isNotEmpty()) match = cat in requiredCategories
+        if (match && requiredTypes.isNotEmpty()) match = typ in requiredTypes
+        if (match && requiredSeverities.isNotEmpty()) match = sev in requiredSeverities
+        if (match && freeText.isNotEmpty()) {
+            val hay = listOf(f.str("title"), f.str("rule"), f.str("ruleId"), f.str("path"), f.str("component"), concern, tags.joinToString(" ")).joinToString(" ").lowercase(Locale.ROOT)
+            match = freeText.all { hay.contains(it) }
+        }
+
+        if (match) {
+            kept += f
+        } else if (!suppressed && sev in setOf("critical", "high", "error")) {
+            hiddenBlockers++
+        }
+    }
+
+    return FilteredFindingsSummary(
+        findings = kept,
+        totalCount = allFindings.size,
+        hiddenBlockerCount = hiddenBlockers,
+        concernCounts = concernCounts,
+    )
+}

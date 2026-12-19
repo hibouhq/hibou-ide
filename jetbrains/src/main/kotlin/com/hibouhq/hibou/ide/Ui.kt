@@ -267,6 +267,8 @@ class HibouToolWindowFactory : ToolWindowFactory, DumbAware {
         var viewScope: String = "workspace" // changes | workspace | file
         var diffScope: String = HibouSettings.get().effectivePreCommitScope()
         var remoteFindings: List<JsonObject> = emptyList()
+        var reportedTotalCount: Int? = null
+        var reportedHiddenBlockers: Int? = null
         var changesResult: JsonObject? = null
         var changesRequestSeq = 0L
         var teamUserPresets: List<PresetItem> = emptyList()
@@ -286,6 +288,7 @@ class HibouToolWindowFactory : ToolWindowFactory, DumbAware {
         val repoModel = DefaultComboBoxModel<RepoChoice>()
         val repoCombo = ComboBox(repoModel).apply {
             maximumSize = Dimension(260, 28)
+            accessibleContext.accessibleName = "Repository selector"
         }
         val summaryLabel = JBLabel("hibou")
         val metaLabel = JBLabel().apply {
@@ -313,10 +316,29 @@ class HibouToolWindowFactory : ToolWindowFactory, DumbAware {
         }
         val rescanBaseFont = rescanBtn.font
 
-        val searchField = SearchTextField(false)
-        val tabCombo = ComboBox(arrayOf("All", "Critical & High", "Secrets", "Suppressed"))
-        val groupCombo = ComboBox(arrayOf("Group: File", "Group: Severity", "Group: Rule"))
-        val presetsBtn = JButton("Presets ▾")
+        val searchField = SearchTextField(false).apply {
+            textEditor.accessibleContext.accessibleName = "Filter findings"
+            textEditor.accessibleContext.accessibleDescription = "Supports concern:, tag:, category:, type:, severity:, and free-text search"
+        }
+        val tabCombo = ComboBox(arrayOf("All", "Critical & High", "Secrets", "Suppressed")).apply {
+            accessibleContext.accessibleName = "Finding category filter"
+        }
+        val groupCombo = ComboBox(arrayOf("Group: File", "Group: Severity", "Group: Rule")).apply {
+            accessibleContext.accessibleName = "Group findings by"
+        }
+        val presetsBtn = JButton("Presets ▾").apply {
+            accessibleContext.accessibleName = "Filter presets"
+        }
+        val disclosurePanel = JPanel(FlowLayout(FlowLayout.LEFT, 8, 2)).apply {
+            border = JBUI.Borders.empty(2, 8)
+            isVisible = false
+        }
+        val disclosureLabel = JBLabel()
+        val clearFilterBtn = JButton("Show all").apply {
+            accessibleContext.accessibleName = "Clear active filters and show all findings"
+        }
+        disclosurePanel.add(disclosureLabel)
+        disclosurePanel.add(clearFilterBtn)
         val changesScopeBtn = JToggleButton("Changes")
         val workspaceScopeBtn = JToggleButton("Workspace", true)
         val currentFileScopeBtn = JToggleButton("Current File")
@@ -341,6 +363,7 @@ class HibouToolWindowFactory : ToolWindowFactory, DumbAware {
         val listModel = DefaultListModel<FindingRow>()
         val list = JBList(listModel).apply {
             selectionMode = ListSelectionModel.SINGLE_SELECTION
+            accessibleContext.accessibleName = "Hibou security findings"
             emptyText.text = "No open findings."
             cellRenderer = object : ColoredListCellRenderer<FindingRow>() {
                 override fun customizeCellRenderer(
@@ -374,6 +397,14 @@ class HibouToolWindowFactory : ToolWindowFactory, DumbAware {
                     }
                     if (f.str("provenance") == "local") {
                         append("  [Local]", SimpleTextAttributes.REGULAR_ITALIC_ATTRIBUTES)
+                    }
+                    val cLabel = concernLabel(f.str("concern"))
+                    if (cLabel.isNotEmpty()) {
+                        append("  [$cLabel]", SimpleTextAttributes.GRAYED_ATTRIBUTES)
+                    }
+                    val tags = f.getAsJsonArray("tags")?.mapNotNull { it.takeIf { p -> p.isJsonPrimitive }?.asString }?.take(2).orEmpty()
+                    if (tags.isNotEmpty()) {
+                        append("  ${tags.joinToString(" ") { "#$it" }}", SimpleTextAttributes.GRAYED_ITALIC_ATTRIBUTES)
                     }
                     if (f.get("verified")?.asBoolean == true) {
                         append("  [Verified Live]", SimpleTextAttributes.ERROR_ATTRIBUTES)
@@ -547,34 +578,29 @@ class HibouToolWindowFactory : ToolWindowFactory, DumbAware {
             val activeFile = if (viewScope == "file") {
                 FileEditorManager.getInstance(project).selectedFiles.firstOrNull()?.path?.replace('\\', '/')?.lowercase()
             } else null
-            val queryText = searchField.text.trim().lowercase()
-
-            val filtered = remoteFindings.filter { f ->
-                val sev = f.str("severity").lowercase()
-                val cat = f.str("category").lowercase()
-                val suppressed = f.str("status") == "suppressed" || f.get("accepted")?.asBoolean == true
-                when (activeTab) {
-                    "high" -> !suppressed && sev in setOf("critical", "high")
-                    "secrets" -> !suppressed && cat == "secret"
-                    "suppressed" -> suppressed
-                    else -> HibouSettings.get().state.showSuppressed || !suppressed
+            val summary = filterFindingsWithCounts(
+                allFindings = remoteFindings,
+                activeTab = activeTab,
+                showSuppressed = HibouSettings.get().state.showSuppressed,
+                query = searchField.text,
+                activeFile = activeFile,
+                presetQuery = currentPresetQuery,
+            )
+            val filtered = summary.findings
+            val totalCount = reportedTotalCount ?: summary.totalCount
+            val hiddenBlockers = reportedHiddenBlockers ?: summary.hiddenBlockerCount
+            if (filtered.size < totalCount || hiddenBlockers > 0) {
+                val msg = buildString {
+                    append("Showing ${filtered.size} of $totalCount")
+                    if (hiddenBlockers > 0) {
+                        append(" · $hiddenBlockers blocking finding${if (hiddenBlockers == 1) "" else "s"} hidden")
+                    }
                 }
-            }.filter { f ->
-                if (activeFile != null) {
-                    val uriPath = runCatching { java.net.URI(f.str("uri")).path }.getOrDefault(f.str("path")).replace('\\', '/').lowercase()
-                    uriPath == activeFile || (f.str("path").isNotEmpty() && activeFile.endsWith("/" + f.str("path").replace('\\', '/').lowercase()))
-                } else true
-            }.filter { f ->
-                if (currentPresetQuery.get("kev")?.asBoolean == true && f.get("kev")?.asBoolean != true) return@filter false
-                if (currentPresetQuery.get("fixAvailable")?.asBoolean == true && f.get("fixAvailable")?.asBoolean != true) return@filter false
-                val presetSev = currentPresetQuery.getAsJsonArray("severity")?.map { it.asString.lowercase() }?.toSet()
-                if (presetSev != null && presetSev.isNotEmpty() && f.str("severity").lowercase() !in presetSev) return@filter false
-                val presetCat = currentPresetQuery.getAsJsonArray("category")?.map { it.asString.lowercase() }?.toSet()
-                if (presetCat != null && presetCat.isNotEmpty() && f.str("category").lowercase() !in presetCat) return@filter false
-                if (queryText.isNotEmpty()) {
-                    val hay = listOf(f.str("title"), f.str("rule"), f.str("ruleId"), f.str("path"), f.str("component")).joinToString(" ").lowercase()
-                    hay.contains(queryText)
-                } else true
+                disclosureLabel.text = msg
+                disclosureLabel.accessibleContext.accessibleName = msg
+                disclosurePanel.isVisible = true
+            } else {
+                disclosurePanel.isVisible = false
             }
 
             service.activeFindings = remoteFindings
@@ -614,6 +640,8 @@ class HibouToolWindowFactory : ToolWindowFactory, DumbAware {
                     .thenAccept { res ->
                         ApplicationManager.getApplication().invokeLater {
                             remoteFindings = res?.getAsJsonArray("findings")?.map { it.asJsonObject }.orEmpty()
+                            reportedTotalCount = res?.get("totalCount")?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isNumber }?.asInt
+                            reportedHiddenBlockers = res?.get("hiddenBlockerCount")?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isNumber }?.asInt
                             rebuildList()
                         }
                     }
@@ -809,6 +837,25 @@ class HibouToolWindowFactory : ToolWindowFactory, DumbAware {
                 updateDetail(list.selectedValue?.finding)
             }
         }
+        clearFilterBtn.addActionListener {
+            activeTab = "all"
+            tabCombo.selectedIndex = 0
+            searchField.text = ""
+            currentPresetQuery = JsonObject()
+            reportedTotalCount = null
+            reportedHiddenBlockers = null
+            rebuildList()
+        }
+        list.addKeyListener(object : java.awt.event.KeyAdapter() {
+            override fun keyPressed(e: java.awt.event.KeyEvent) {
+                if (e.keyCode == java.awt.event.KeyEvent.VK_ENTER || e.keyCode == java.awt.event.KeyEvent.VK_SPACE) {
+                    list.selectedValue?.finding?.let {
+                        e.consume()
+                        openFinding(project, it)
+                    }
+                }
+            }
+        })
         list.addMouseListener(object : MouseAdapter() {
             override fun mouseClicked(e: MouseEvent) {
                 if (e.clickCount == 2) list.selectedValue?.finding?.let { openFinding(project, it) }
@@ -855,6 +902,7 @@ class HibouToolWindowFactory : ToolWindowFactory, DumbAware {
             add(bannerPanel)
             add(headerRow)
             add(filterRow)
+            add(disclosurePanel)
         }
         val findingsCard = JPanel(BorderLayout()).apply {
             add(topBox, BorderLayout.NORTH)

@@ -385,4 +385,92 @@ test("panel.js renders loading spinner cleanly and renders Local Mode findings w
     walkElements(scanningBtn!).some((e) => e.className.includes("codicon-modifier-spin")),
     "expected spinning icon while rescanning",
   );
+
+  // Verify ARIA combobox/tablist, concern/tag badges, hiddenBlockerCount disclosure, and keyboard tab navigation.
+  dispatchMessage({
+    type: "update",
+    mode: "local",
+    state: { ...baseState, tab: "iac", query: "concern:security" },
+    status: readyStatus,
+    findings: [
+      { ...loadedFindings[1], concern: "security", tags: ["cis", "k8s"] },
+    ],
+    all: loadedFindings,
+    totalCount: 3,
+    hiddenBlockerCount: 2,
+    error: "",
+    presets: [],
+    canWriteUser: false,
+    canWriteOrg: false,
+    presetsError: "",
+    repos: [],
+    followsEditor: true,
+    allRepos: false,
+    loading: false,
+    activeUri: "",
+  });
+
+  const elsA11y = walkElements(app);
+  const combo = elsA11y.find((e) => e.id === "q");
+  assert.equal(combo?.attrs.role, "combobox");
+  assert.equal(combo?.attrs["aria-label"], "Filter findings");
+  assert.equal(combo?.attrs["aria-controls"], "suggest");
+  const tablist = elsA11y.find((e) => e.attrs.role === "tablist");
+  assert.equal(tablist?.attrs["aria-label"], "Finding categories");
+  const disclosure = elsA11y.find((e) => e.className.includes("filter-disclosure"));
+  assert.equal(disclosure?.attrs.role, "status");
+  assert.ok(disclosure?.textContent.includes("Showing 1 of 3"), "disclosure must include totalCount");
+  assert.ok(disclosure?.textContent.includes("2 blocking findings hidden"), "disclosure must include hiddenBlockerCount");
+  const a11yTexts = collectTexts(app);
+  assert.ok(a11yTexts.includes("Security"), "expected plain concern badge");
+  assert.ok(a11yTexts.includes("cis"), "expected secondary tag badge");
+  const activeTabEl = elsA11y.find((e) => e.attrs.role === "tab" && e.attrs["aria-selected"] === "true");
+  assert.ok(activeTabEl?.listeners.keydown?.length, "tabs must handle arrow key navigation");
+  activeTabEl!.listeners.keydown[0]({ key: "ArrowRight", preventDefault: () => undefined });
+  const navMsg = JSON.parse(JSON.stringify(posted[posted.length - 1]));
+  assert.deepEqual(navMsg, { type: "setView", patch: { tab: "secrets" } });
+
+  // Offline local setupNeeded state and staged empty changes state.
+  dispatchMessage({
+    type: "update",
+    mode: "local",
+    state: baseState,
+    status: { root: "/workspaces/hibou", mode: "local", state: "setupNeeded", message: "Install fouine binary" },
+    findings: [],
+    all: [],
+    error: "",
+    presets: [],
+    canWriteUser: false,
+    canWriteOrg: false,
+    presetsError: "",
+    repos: [],
+    followsEditor: true,
+    allRepos: false,
+    loading: false,
+    activeUri: "",
+  });
+  assert.ok(collectTexts(app).includes("Local analyzer setup needed"));
+
+  dispatchMessage({
+    type: "update",
+    mode: "local",
+    state: { ...baseState, viewScope: "changes" },
+    status: readyStatus,
+    findings: [],
+    all: [],
+    error: "",
+    presets: [],
+    canWriteUser: false,
+    canWriteOrg: false,
+    presetsError: "",
+    repos: [],
+    followsEditor: true,
+    allRepos: false,
+    loading: false,
+    activeUri: "",
+    diffScope: "staged",
+    changesStatus: "ready",
+    changesResult: { scope: "staged", baseRef: "HEAD", changedFiles: 0, unstagedFiles: 3, domains: [], added: [], fixed: [], unverified: [] },
+  });
+  assert.ok(collectTexts(app).some((t) => t.includes("Nothing staged yet (3 unstaged files)")));
 });
