@@ -8,7 +8,9 @@ version, while the extensions update from the stores on their own schedule.**
 One extension version therefore talks to every hibou version still in use.
 
 This file is the contract between the two. Standard LSP 3.18 covers
-diagnostics, hover and code actions; everything hibou-specific is below.
+diagnostics, hover, inlay hints (suppression labels, directive hovers, and
+suppressed-code hovers proxied to `fouine lsp` when active), and code actions;
+everything hibou-specific is below.
 
 ## Versioning
 

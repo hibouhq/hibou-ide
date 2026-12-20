@@ -447,3 +447,21 @@ export function statusBarWithDelta(base: StatusBarView, res: ChangesResult | und
     warning: base.warning || hasBlocking,
   };
 }
+
+export type SuppressionHintMode = "name" | "icon" | "off";
+
+export function suppressionHintMode(raw: unknown): SuppressionHintMode {
+  return raw === "icon" || raw === "off" ? raw : "name";
+}
+
+export function compactSuppressionLabel(label: string, mode: SuppressionHintMode): string | undefined {
+  if (mode === "off") return undefined;
+  if (mode === "name") return label;
+  const wsIdx = label.search(/\s/u);
+  if (wsIdx === -1) return label;
+  const icon = label.slice(0, wsIdx);
+  if (label.startsWith("⊘")) return "⊘";
+  const rest = label.slice(wsIdx);
+  const suffix = rest.match(/(\s×\d+|\s·\s.+)$/u)?.[1] ?? "";
+  return icon + suffix;
+}

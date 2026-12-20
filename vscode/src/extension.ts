@@ -8,7 +8,7 @@ import { LanguageClient, LanguageClientOptions, Middleware, ResponseError, Serve
 import { FouineSetupNeededError, resolveBinary, resolveFouineBinary, userLevelSetting, userLevelStringSetting } from "./binary";
 
 const execFileAsync = promisify(execFile);
-import { DiffScope, isEphemeralWorktreePath, LocalEngineStatus, PreCommitBlockOn, sortStatuses, Status, statusBar, statusBarWithDelta, statusForPath } from "./format";
+import { compactSuppressionLabel, DiffScope, isEphemeralWorktreePath, LocalEngineStatus, PreCommitBlockOn, sortStatuses, Status, statusBar, statusBarWithDelta, statusForPath, suppressionHintMode } from "./format";
 import { FindingsPanel } from "./panel";
 import { isInsecureRemote, normalizeServer } from "./platform";
 import { HibouBaseContentProvider, openPreCommitDiff, openPreCommitItem, PreCommitNode, PreCommitTreeProvider } from "./preCommitTree";
@@ -212,6 +212,8 @@ class Extension {
           void this.restart();
         } else if (e.affectsConfiguration("hibou.coverage.enabled")) {
           this.coverage.refreshAll();
+        } else if (e.affectsConfiguration("hibou.inlayHints.suppressions")) {
+          this.refreshInlayHints();
         } else if (e.affectsConfiguration("hibou.rescanMode")) {
           if (this.rescanMode() === "auto") {
             this.manualDirty = false;
@@ -722,7 +724,32 @@ class Extension {
         return Promise.resolve();
       },
       didClose: (doc, next) => (this.rescanMode() === "manual" ? Promise.resolve() : next(doc)),
+      provideInlayHints: async (document, viewPort, token, next) => {
+        const mode = suppressionHintMode(vscode.workspace.getConfiguration("hibou", document.uri).get("inlayHints.suppressions"));
+        if (mode === "off") return [];
+        const hints = await next(document, viewPort, token);
+        if (!hints || mode === "name") return hints;
+        for (const h of hints) {
+          if (typeof h.label === "string") {
+            const label = compactSuppressionLabel(h.label, mode);
+            if (label !== undefined) h.label = label;
+          }
+        }
+        return hints;
+      },
     };
+  }
+
+  private refreshInlayHints(): void {
+    try {
+      const feature = this.client?.getFeature("textDocument/inlayHint");
+      if (!feature) return;
+      for (const editor of vscode.window.visibleTextEditors) {
+        feature.getProvider(editor.document)?.onDidChangeInlayHints.fire();
+      }
+    } catch {
+      // Hints refresh on the next edit or scroll if the client is not ready.
+    }
   }
 
   private syncOpenDocuments(): void {

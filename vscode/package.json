@@ -131,6 +131,21 @@
           "default": false,
           "description": "Also show suppressed and accepted findings, as faded hints."
         },
+        "hibou.inlayHints.suppressions": {
+          "type": "string",
+          "enum": [
+            "name",
+            "icon",
+            "off"
+          ],
+          "enumDescriptions": [
+            "Concern icon and rule name after each suppressed rule ID",
+            "Concern icon only (name in hover)",
+            "No inline suppression hints (hovers still work)"
+          ],
+          "default": "name",
+          "markdownDescription": "Inline hints after rule IDs in `#nosec` / `fouine:disable` comments. VS Code also caps inlay text per line with `editor.inlayHints.maximumLength`."
+        },
         "hibou.coverage.enabled": {
           "type": "boolean",
           "default": false,

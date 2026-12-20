@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  compactSuppressionLabel,
   concernLabel,
   countsLabel,
   effectiveQuery,
@@ -13,6 +14,7 @@ import {
   Status,
   statusBar,
   statusForPath,
+  suppressionHintMode,
 } from "../format";
 import {
   binaryName,
@@ -226,4 +228,20 @@ test("concernLabel and legacy category:security query migration", () => {
     tab: "iac",
     query: "tag:cis",
   });
+});
+
+test("suppressionHintMode and compactSuppressionLabel handle name, icon, off, and status suffixes", () => {
+  assert.equal(suppressionHintMode("name"), "name");
+  assert.equal(suppressionHintMode("icon"), "icon");
+  assert.equal(suppressionHintMode("off"), "off");
+  assert.equal(suppressionHintMode("bogus"), "name");
+  assert.equal(suppressionHintMode(undefined), "name");
+
+  assert.equal(compactSuppressionLabel("🛡️ open-redirect", "name"), "🛡️ open-redirect");
+  assert.equal(compactSuppressionLabel("🛡️ open-redirect", "icon"), "🛡️");
+  assert.equal(compactSuppressionLabel("🛡️ open-redirect ×2", "icon"), "🛡️ ×2");
+  assert.equal(compactSuppressionLabel("🔧 unchecked-defer-error · no match", "icon"), "🔧 · no match");
+  assert.equal(compactSuppressionLabel("⊘ excluded", "icon"), "⊘");
+  assert.equal(compactSuppressionLabel("•", "icon"), "•");
+  assert.equal(compactSuppressionLabel("🛡️ open-redirect", "off"), undefined);
 });

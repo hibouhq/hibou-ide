@@ -8,6 +8,7 @@ VSCodium, code-server, Theia).
   working copy with git. A finding whose code you changed stays visible and
   is marked "may already be fixed" until the next scan confirms it.
 - **Hover** with rule, CWE, CVSS, EPSS, KEV, reachability and a link to hibou.
+- **Suppression inlay hints** after rule IDs in `#nosec` / `fouine:disable` comments (configurable via `hibou.inlayHints.suppressions`: `"name"`, `"icon"`, or `"off"`); hovers on directives and suppressed code always show the full rule summary and reason.
 - **Quick fixes**: suppress with the scanner's own directive and a required
   justification (`// #nosec G101 -- reason`, `nosemgrep`, `eslint-disable-next-line`,
   `# nosec`, `gitleaks:allow`); accept the risk; mark a false positive; dispute a

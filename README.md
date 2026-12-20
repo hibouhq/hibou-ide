@@ -1,7 +1,8 @@
 # hibou IDE extensions
 
 [hibou](https://hibouhq.com) security findings in your editor, on the lines
-where they were found.
+where they were found (including inline suppression inlay hints and hover cards
+on directives and suppressed code when local `fouine` analysis is active).
 
 | Directory | Editors | Store |
 |---|---|---|
